@@ -18,6 +18,9 @@ pub mod delete;
 pub mod index;
 pub mod ingest;
 pub mod rules;
+// naMailu fork: outgoing Sieve copies ask the MTA hook (NAMAILU_FORK.md #7)
+pub mod outbound_hook;
+pub mod outgoing_spam;
 
 #[derive(Debug)]
 pub struct ActiveScript {
