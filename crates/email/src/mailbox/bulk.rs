@@ -144,6 +144,21 @@ fn find_marked(cache: &MessageStoreCache) -> Option<u32> {
         .map(|item| item.document_id)
 }
 
+/// A top-level folder named "Hromadné" or "Bulk" (any case).
+fn find_by_name(cache: &MessageStoreCache) -> Option<u32> {
+    cache
+        .mailboxes
+        .items
+        .iter()
+        .find(|item| {
+            item.parent_id == u32::MAX
+                && BULK_FOLDER_NAMES
+                    .iter()
+                    .any(|bulk| item.name.chars().flat_map(char::to_lowercase).eq(bulk.chars()))
+        })
+        .map(|item| item.document_id)
+}
+
 fn inbox_provisioned(cache: &MessageStoreCache) -> bool {
     cache
         .mailboxes
@@ -156,12 +171,13 @@ fn inbox_provisioned(cache: &MessageStoreCache) -> bool {
 ///
 /// * A folder carrying the bulk marker is used whatever its current name or
 ///   place: the user may rename or move it.
+/// * An existing top-level "Hromadné"/"Bulk" folder is adopted (marked).
 /// * If the account had a bulk folder and the user deleted it (INBOX carries
-///   the "provisioned" marker), the answer is `None` and the message goes to
-///   Junk as before. The folder is never created again.
-/// * Otherwise an existing top-level "Hromadné"/"Bulk" folder is adopted, or a
-///   new subscribed top-level folder is created in the account's language.
-///   Accounts without a bulk language (agents) get `None`.
+///   the "provisioned" marker), nothing is created and the message goes to
+///   Junk as before. Creating a top-level "Hromadné"/"Bulk" folder by hand
+///   turns the feature back on (it is adopted).
+/// * Otherwise a new subscribed top-level folder is created in the account's
+///   language. Accounts without a bulk language (agents) get `None`.
 pub async fn bulk_mailbox_id(server: &Server, account_id: u32) -> trc::Result<Option<u32>> {
     let cache = server
         .get_cached_messages(account_id)
@@ -170,13 +186,13 @@ pub async fn bulk_mailbox_id(server: &Server, account_id: u32) -> trc::Result<Op
     if let Some(id) = find_marked(&cache) {
         return Ok(Some(id));
     }
-    if inbox_provisioned(&cache) {
-        return Ok(None);
-    }
     let account = server.account(account_id).await.caused_by(trc::location!())?;
     let Some(name) = bulk_folder_name(account.locale) else {
         return Ok(None);
     };
+    if inbox_provisioned(&cache) && find_by_name(&cache).is_none() {
+        return Ok(None);
+    }
 
     let lock = server.lock_mailbox_names(account_id).await?;
     let result = provision(server, account_id, name, &account).await;
@@ -198,7 +214,8 @@ async fn provision(
     if let Some(id) = find_marked(&cache) {
         return Ok(Some(id));
     }
-    if inbox_provisioned(&cache) {
+    let existing = find_by_name(&cache);
+    if existing.is_none() && inbox_provisioned(&cache) {
         return Ok(None);
     }
 
@@ -235,15 +252,7 @@ async fn provision(
         .caused_by(trc::location!())?;
 
     // Adopt an existing top-level folder of that name (any language).
-    let existing = cache.mailboxes.items.iter().find(|item| {
-        item.parent_id == u32::MAX
-            && BULK_FOLDER_NAMES
-                .iter()
-                .any(|bulk| item.name.chars().flat_map(char::to_lowercase).eq(bulk.chars()))
-    });
-
-    if let Some(existing) = existing {
-        let document_id = existing.document_id;
+    if let Some(document_id) = existing {
         let Some(current) = server
             .store()
             .get_value::<Archive<ArchiveBytes>>(ValueKey::archive(

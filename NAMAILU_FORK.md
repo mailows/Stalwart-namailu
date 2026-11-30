@@ -183,6 +183,7 @@ them):
   or place, so the user may rename or move it;
 - `FORK_FLAG_BULK_PROVISIONED` (bit 14) on INBOX once a folder was created: if
   the user deletes the bulk folder it is not created again (mail goes to Junk).
+  Creating a top-level "Hromadné"/"Bulk" folder by hand turns it back on.
 
 An existing top-level "Hromadné"/"Bulk" folder is adopted instead of creating a
 second one. Creation runs under the mailbox-name lock and respects the
