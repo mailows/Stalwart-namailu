@@ -28,7 +28,7 @@ rewrite and none of them applies as a patch. Plan and status:
 | 12 | scan + strip verdict headers on JMAP import/set and IMAP APPEND | ported | `crates/email/src/message/ingest.rs`, `crates/jmap/src/email/{import,set}.rs`, `crates/imap/src/op/append.rs` |
 | 13 | Google FBL: server-owned, DKIM-signed Feedback-ID | ported | `crates/smtp/src/inbound/{data,dkim}.rs`, `crates/common/src/config/smtp/auth.rs` |
 | 14 | open IMAP/POP3/ManageSieve sessions revalidate the account (review K5) | **dropped in 1.2**: upstream 1.2.0 does the same (`Server::assert_session_access` before every command and on IDLE wake-ups, `BYE` on revocation) | — |
-| 15 | verified bulk mail (newsletters) goes to the account's "Hromadné"/"Bulk" folder instead of Junk | new in 1.2 | `crates/email/src/mailbox/{bulk,mod}.rs`, `crates/email/src/cache/mailbox.rs`, `crates/common/src/lib.rs` (`MailboxCache::fork_flags`), `crates/email/src/message/ingest.rs` |
+| 15 | verified bulk mail (newsletters) goes to the account's "Hromadné"/"Bulk" folder instead of Junk | new in 1.2 | `crates/email/src/mailbox/{bulk,mod}.rs`, `crates/email/src/cache/mailbox.rs`, `crates/common/src/lib.rs` (`MailboxCache::fork_flags`), `crates/email/src/message/ingest.rs`, JMAP `namailuIsBulk` |
 
 ## Unified password (1, 3, 5)
 
@@ -184,6 +184,11 @@ them):
 - `FORK_FLAG_BULK_PROVISIONED` (bit 14) on INBOX once a folder was created: if
   the user deletes the bulk folder it is not created again (mail goes to Junk).
   Creating a top-level "Hromadné"/"Bulk" folder by hand turns it back on.
+
+JMAP `Mailbox/get` has a read-only fork property `namailuIsBulk` (returned only
+when requested; `crates/jmap-proto/src/object/mailbox.rs`,
+`crates/jmap/src/mailbox/get.rs`). The control plane's agent API and MCP find
+the bulk folder by it, whatever its name.
 
 An existing top-level "Hromadné"/"Bulk" folder is adopted instead of creating a
 second one. Creation runs under the mailbox-name lock and respects the

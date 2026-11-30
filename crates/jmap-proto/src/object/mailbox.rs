@@ -39,6 +39,8 @@ pub enum MailboxProperty {
     IsSubscribed,
     Metadata,
     PrivateMetadata,
+    // naMailu fork (NAMAILU_FORK.md #15): read-only, true on the bulk folder
+    NamailuIsBulk,
 
     // Other
     IdValue(Id),
@@ -190,6 +192,7 @@ impl MailboxProperty {
             MailboxProperty::ShareWith => "shareWith",
             MailboxProperty::Metadata => "metadata",
             MailboxProperty::PrivateMetadata => "privateMetadata",
+            MailboxProperty::NamailuIsBulk => "namailuIsBulk",
             MailboxProperty::Rights(mailbox_right) => mailbox_right.as_str(),
             MailboxProperty::Pointer(json_pointer) => return Text::Display(json_pointer),
             MailboxProperty::IdValue(id) => return Text::Id(*id),
@@ -228,6 +231,7 @@ impl MailboxProperty {
         "mayShare" => MailboxProperty::Rights(MailboxRight::MayShare),
         "maySetMetadata" => MailboxProperty::Rights(MailboxRight::MaySetMetadata),
         "isSubscribed" => MailboxProperty::IsSubscribed,
+        "namailuIsBulk" => MailboxProperty::NamailuIsBulk,
     );
 
     fn parse(value: &str, patch_depth: Option<PointerDepth>) -> Option<Self> {

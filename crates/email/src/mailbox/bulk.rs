@@ -169,6 +169,8 @@ fn inbox_provisioned(cache: &MessageStoreCache) -> bool {
 
 /// The account's bulk folder, created on the first verified bulk message.
 ///
+/// * Accounts without a bulk language (agents that did not opt in) get `None`,
+///   even if they had a bulk folder before.
 /// * A folder carrying the bulk marker is used whatever its current name or
 ///   place: the user may rename or move it.
 /// * An existing top-level "Hromadné"/"Bulk" folder is adopted (marked).
@@ -183,13 +185,15 @@ pub async fn bulk_mailbox_id(server: &Server, account_id: u32) -> trc::Result<Op
         .get_cached_messages(account_id)
         .await
         .caused_by(trc::location!())?;
-    if let Some(id) = find_marked(&cache) {
-        return Ok(Some(id));
-    }
+    // The locale is checked first: switching an account back to the default
+    // locale (agent opt-out) stops filing even into an existing bulk folder.
     let account = server.account(account_id).await.caused_by(trc::location!())?;
     let Some(name) = bulk_folder_name(account.locale) else {
         return Ok(None);
     };
+    if let Some(id) = find_marked(&cache) {
+        return Ok(Some(id));
+    }
     if inbox_provisioned(&cache) && find_by_name(&cache).is_none() {
         return Ok(None);
     }

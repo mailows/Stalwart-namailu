@@ -200,6 +200,10 @@ impl MailboxGet for Server {
                     MailboxProperty::IsSubscribed => {
                         Value::Bool(cached_mailbox.subscribers.contains(&personal_id))
                     }
+                    // naMailu fork (NAMAILU_FORK.md #15): only when asked for
+                    MailboxProperty::NamailuIsBulk => Value::Bool(
+                        cached_mailbox.fork_flags & email::mailbox::FORK_FLAG_BULK_FOLDER != 0,
+                    ),
                     MailboxProperty::ShareWith => JmapRights::share_with::<Mailbox>(
                         account_id,
                         access_token,
