@@ -376,6 +376,7 @@ fn mailbox_item(document_id: u32, mailbox: &ArchivedMailbox) -> MailboxCache {
             })
             .collect(),
         metadata_kinds: mailbox.metadata_kinds(),
+        fork_flags: mailbox.fork_flags(),
     }
 }
 

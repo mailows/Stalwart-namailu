@@ -28,7 +28,7 @@ rewrite and none of them applies as a patch. Plan and status:
 | 12 | scan + strip verdict headers on JMAP import/set and IMAP APPEND | ported | `crates/email/src/message/ingest.rs`, `crates/jmap/src/email/{import,set}.rs`, `crates/imap/src/op/append.rs` |
 | 13 | Google FBL: server-owned, DKIM-signed Feedback-ID | ported | `crates/smtp/src/inbound/{data,dkim}.rs`, `crates/common/src/config/smtp/auth.rs` |
 | 14 | open IMAP/POP3/ManageSieve sessions revalidate the account (review K5) | **dropped in 1.2**: upstream 1.2.0 does the same (`Server::assert_session_access` before every command and on IDLE wake-ups, `BYE` on revocation) | — |
-| 15 | verified bulk mail (newsletters) goes to the account's "Hromadné"/"Bulk" folder instead of Junk | new in 1.2 | `crates/email/src/mailbox/{bulk,mod}.rs`, `crates/email/src/message/ingest.rs` |
+| 15 | verified bulk mail (newsletters) goes to the account's "Hromadné"/"Bulk" folder instead of Junk | new in 1.2 | `crates/email/src/mailbox/{bulk,mod}.rs`, `crates/email/src/cache/mailbox.rs`, `crates/common/src/lib.rs` (`MailboxCache::fork_flags`), `crates/email/src/message/ingest.rs` |
 
 ## Unified password (1, 3, 5)
 
@@ -155,8 +155,8 @@ default header list is generated code and left unchanged.)
 
 ## Bulk folder (15)
 
-A message the spam filter calls spam is filed into the account's top-level
-folder named "Hromadné" or "Bulk" (case-insensitive) instead of Junk when the
+A message the spam filter calls spam is filed into the account's bulk folder
+instead of Junk when the
 filter's own `X-Spam-Result` (the topmost one, prepended at DATA; a sender's
 header of the same name is below it and ignored) shows:
 
@@ -169,10 +169,24 @@ header of the same name is below it and ignored) shows:
 Card-in-address-book and trusted-reply overrides still win (they go to Inbox).
 Only messages headed for Inbox are considered (a Sieve `fileinto` is kept).
 
-Stalwart never creates the folder: the control plane creates it for new human
-mailboxes in the customer's language (`ensure_bulk_folder`). Agent mailboxes
-have none and keep Junk, which their API exposes as `spam`. Without the folder
-the behaviour is upstream's.
+The folder is created with the first such message, by account locale:
+`cs-CZ` → "Hromadné", `en-GB` → "Bulk"; any other locale (the default `en-US`)
+→ no folder, the behaviour is upstream's. The control plane sets the locale of
+human mailboxes (`app/jazyk_uctu.py`); agent mailboxes stay `en-US` and keep
+Junk, which their API exposes as `spam`.
+
+Markers live in the upper byte of `Mailbox::flags` (role = low nibble, presence
+metadata = next nibble; upstream and 1.0.3 mask both, so a rollback ignores
+them):
+
+- `FORK_FLAG_BULK_FOLDER` (bit 15) on the bulk folder: found whatever its name
+  or place, so the user may rename or move it;
+- `FORK_FLAG_BULK_PROVISIONED` (bit 14) on INBOX once a folder was created: if
+  the user deletes the bulk folder it is not created again (mail goes to Junk).
+
+An existing top-level "Hromadné"/"Bulk" folder is adopted instead of creating a
+second one. Creation runs under the mailbox-name lock and respects the
+`MaxMailboxes` quota.
 
 ## Build
 

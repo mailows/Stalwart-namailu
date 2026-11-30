@@ -413,6 +413,8 @@ pub struct MailboxCache {
     pub uid_validity: u32,
     pub acls: TinyVec<[AclGrant; 2]>,
     pub metadata_kinds: MetadataKinds,
+    // naMailu fork (NAMAILU_FORK.md #15): upper byte of the mailbox flags
+    pub fork_flags: u16,
 }
 
 const _: () = assert!(size_of::<MailboxCache>() <= 136);

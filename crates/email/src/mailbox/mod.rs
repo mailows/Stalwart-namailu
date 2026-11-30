@@ -33,6 +33,21 @@ pub(crate) const METADATA_MASK: u16 = 0x00F0;
 
 const _: () = assert!(((Mailbox::TRACKED.bits() as u16) << METADATA_SHIFT) & !METADATA_MASK == 0);
 
+// naMailu fork (NAMAILU_FORK.md #15): the upper byte of `Mailbox::flags` is
+// unused upstream (role = low nibble, presence metadata = next nibble). The
+// fork keeps its own markers there; upstream code and older images mask them
+// out, and every rename/move path deserialises the whole mailbox, so a marker
+// survives renaming or moving the folder.
+pub const FORK_FLAGS_MASK: u16 = 0xFF00;
+/// This mailbox is the account's bulk folder.
+pub const FORK_FLAG_BULK_FOLDER: u16 = 1 << 15;
+/// Set on INBOX once a bulk folder was created for the account, so a bulk
+/// folder the user deleted is not created again.
+pub const FORK_FLAG_BULK_PROVISIONED: u16 = 1 << 14;
+
+const _: () = assert!(FORK_FLAGS_MASK & (ROLE_MASK | METADATA_MASK) == 0);
+const _: () = assert!((FORK_FLAG_BULK_FOLDER | FORK_FLAG_BULK_PROVISIONED) & !FORK_FLAGS_MASK == 0);
+
 #[derive(rkyv::Archive, rkyv::Deserialize, rkyv::Serialize, Debug, Clone, PartialEq, Eq)]
 #[rkyv(derive(Debug))]
 pub struct Mailbox {
@@ -111,6 +126,11 @@ impl Mailbox {
 impl ArchivedMailbox {
     pub fn role(&self) -> SpecialUse {
         Mailbox::role_of(self.flags.to_native())
+    }
+
+    /// naMailu fork (#15): fork markers kept in the upper byte of `flags`.
+    pub fn fork_flags(&self) -> u16 {
+        self.flags.to_native() & FORK_FLAGS_MASK
     }
 
     pub fn is_subscribed(&self, subscriber: u32) -> bool {
