@@ -162,7 +162,11 @@ impl ReleasedQuota {
                         -(self.queued_bytes as i64),
                     );
                 }
-                Metadata::Headers { .. } | Metadata::Submission { .. } | Metadata::Blob(_) => {}
+                Metadata::Headers { .. }
+                | Metadata::Submission { .. }
+                | Metadata::Blob(_)
+                | Metadata::SieveAccount { .. }
+                | Metadata::ReleaseAccount { .. } => {}
             }
         }
     }

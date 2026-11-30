@@ -1631,7 +1631,7 @@ fn apply_scan_verdict_headers(raw: &[u8], changes: Vec<Modification>) -> Option<
         match change {
             Modification::AddHeader { name, value }
                 if !value.is_empty()
-                    && !value.bytes().any(|byte| byte == b'\r' || byte == b'\n') =>
+                    && !value.iter().any(|byte| *byte == b'\r' || *byte == b'\n') =>
             {
                 if name.eq_ignore_ascii_case("X-Namailu-Scan-Status") && !status_seen {
                     status_seen = true;
@@ -1642,7 +1642,7 @@ fn apply_scan_verdict_headers(raw: &[u8], changes: Vec<Modification>) -> Option<
                 }
                 additions.extend_from_slice(name.as_bytes());
                 additions.extend_from_slice(b": ");
-                additions.extend_from_slice(value.as_bytes());
+                additions.extend_from_slice(&value);
                 additions.extend_from_slice(b"\r\n");
             }
             Modification::ChangeHeader { name, value, .. }
