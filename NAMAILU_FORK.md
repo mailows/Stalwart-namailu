@@ -1,6 +1,11 @@
-# Namailu fork of Stalwart 1.0.3
+# Namailu fork of Stalwart 1.2.1
 
-Branch `namailu-1.0` on top of upstream `v1.0.3`. It carries the changes of the
+Branch `namailu-1.2` on top of upstream `v1.2.1` (30. 11. 2026, rebased from
+`namailu-1.0` on `v1.0.3`; conflicts were textual, see the commit messages).
+Upstream 1.2.1 makes Basic logins on an OIDC directory fail as invalid
+credentials; this fork keeps change 1 (the IdP password oracle) on purpose.
+
+Branch `namailu-1.0` (the previous base) carried the changes of the
 0.16.26 fork (`namailu-unified-password`, `bad1ab44a`) ported by hand: 1.0 is a
 rewrite and none of them applies as a patch. Plan and status:
 `mail-server/PLAN_STALWART_1.0.md` in the runbook. Every change is marked
@@ -22,6 +27,8 @@ rewrite and none of them applies as a patch. Plan and status:
 | 11 | `verifiedEnvelopeSender`, `dkimVerifiedFrom` in the hook context | ported | `crates/smtp/src/{core/mod,inbound/{mail,session,data}}.rs`, `crates/smtp/src/inbound/hooks/{mod,message}.rs` |
 | 12 | scan + strip verdict headers on JMAP import/set and IMAP APPEND | ported | `crates/email/src/message/ingest.rs`, `crates/jmap/src/email/{import,set}.rs`, `crates/imap/src/op/append.rs` |
 | 13 | Google FBL: server-owned, DKIM-signed Feedback-ID | ported | `crates/smtp/src/inbound/{data,dkim}.rs`, `crates/common/src/config/smtp/auth.rs` |
+| 14 | open IMAP/POP3/ManageSieve sessions revalidate the account (review K5) | **dropped in 1.2**: upstream 1.2.0 does the same (`Server::assert_session_access` before every command and on IDLE wake-ups, `BYE` on revocation) | — |
+| 15 | verified bulk mail (newsletters) goes to the account's "Hromadné"/"Bulk" folder instead of Junk | new in 1.2 | `crates/email/src/mailbox/{bulk,mod}.rs`, `crates/email/src/message/ingest.rs` |
 
 ## Unified password (1, 3, 5)
 
@@ -146,7 +153,28 @@ the same keys that always cover `Feedback-ID`, also for older keys whose persist
 header list lacks it; other mail never signs a `Feedback-ID`. (The registry
 default header list is generated code and left unchanged.)
 
+## Bulk folder (15)
+
+A message the spam filter calls spam is filed into the account's top-level
+folder named "Hromadné" or "Bulk" (case-insensitive) instead of Junk when the
+filter's own `X-Spam-Result` (the topmost one, prepended at DATA; a sender's
+header of the same name is below it and ignored) shows:
+
+- a list marker: `HAS_LIST_UNSUB`, `MAILLIST` or `PRECEDENCE_BULK`;
+- `DKIM_ALLOW` and `DMARC_POLICY_ALLOW` (the From domain is not forged);
+- no rule scoring 3.0 or more and no rule containing `PHISH`;
+- a total below 9.0.
+
+`X-Spam-Status: No, reason=bulk`, no `$Junk` keyword, no classifier training.
+Card-in-address-book and trusted-reply overrides still win (they go to Inbox).
+Only messages headed for Inbox are considered (a Sieve `fileinto` is kept).
+
+Stalwart never creates the folder: the control plane creates it for new human
+mailboxes in the customer's language (`ensure_bulk_folder`). Agent mailboxes
+have none and keep Junk, which their API exposes as `spam`. Without the folder
+the behaviour is upstream's.
+
 ## Build
 
 `Dockerfile.namailu` builds the binary with the features the deployment uses
-(`postgres s3`) on top of the official `stalwartlabs/stalwart:v1.0.3` image.
+(`postgres s3`) on top of the official `stalwartlabs/stalwart:v1.2.1` image.

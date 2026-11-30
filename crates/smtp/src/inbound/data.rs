@@ -1688,7 +1688,7 @@ mod namailu_final_scan_tests {
             Modification::ChangeHeader {
                 index: 1,
                 name: "X-Namailu-Quarantine-Release".into(),
-                value: String::new(),
+                value: Vec::new(),
             },
             Modification::AddHeader {
                 name: "X-Namailu-Scan-Status".into(),

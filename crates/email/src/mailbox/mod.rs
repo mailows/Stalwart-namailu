@@ -12,6 +12,8 @@ use store::{
 use trc::AddContext;
 use types::{acl::AclGrant, collection::SyncCollection, field::Field, special_use::SpecialUse};
 
+// naMailu fork (NAMAILU_FORK.md #15): verified bulk mail folder
+pub mod bulk;
 pub mod destroy;
 pub mod index;
 pub mod lookup;

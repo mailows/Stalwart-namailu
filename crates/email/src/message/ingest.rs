@@ -707,6 +707,31 @@ impl EmailIngest for Server {
                         overridden = Some("trusted-reply");
                     }
 
+                    // naMailu fork (NAMAILU_FORK.md #15): verified bulk mail goes to
+                    // the account's bulk folder instead of Junk. Not junk for mail
+                    // clients ("No, reason=bulk"), and no classifier training.
+                    let mut bulk_mailbox = None;
+                    if is_spam
+                        && params.mailbox_ids == [INBOX_ID]
+                        && crate::mailbox::bulk::message_is_verified_bulk(&raw_message)
+                    {
+                        match crate::mailbox::bulk::bulk_mailbox_id(self, account_id).await {
+                            Ok(Some(id)) => {
+                                bulk_mailbox = Some(id);
+                                is_spam = false;
+                                overridden = Some("bulk");
+                            }
+                            Ok(None) => {}
+                            Err(err) => {
+                                trc::error!(
+                                    err.account_id(account_id)
+                                        .span_id(params.session_id)
+                                        .details("Failed to resolve the bulk folder")
+                                );
+                            }
+                        }
+                    }
+
                     // Add Spam-Status header
                     let result = if is_spam { "Yes" } else { "No" };
                     if let Some(reason) = overridden {
@@ -718,7 +743,9 @@ impl EmailIngest for Server {
                         extra_headers.push(HeaderId::X_SPAM_STATUS, result);
                     }
 
-                    if is_spam && params.mailbox_ids == [INBOX_ID] {
+                    if let Some(bulk_mailbox) = bulk_mailbox {
+                        params.mailbox_ids[0] = bulk_mailbox;
+                    } else if is_spam && params.mailbox_ids == [INBOX_ID] {
                         params.mailbox_ids[0] = JUNK_ID;
                         params.keywords.push(Keyword::Junk);
                     }
