@@ -1,7 +1,9 @@
-# Namailu fork of Stalwart 1.2.1
+# Namailu fork of Stalwart 1.2.3
 
-Branch `namailu-1.2` on top of upstream `v1.2.1` (30. 11. 2026, rebased from
-`namailu-1.0` on `v1.0.3`; conflicts were textual, see the commit messages).
+Branch `namailu-1.2.3`: `namailu-1.2` with upstream `v1.2.3` merged in (6. 12. 2026)
+and change 16. Branch `namailu-1.2` was on top of upstream `v1.2.1` (30. 11. 2026,
+rebased from `namailu-1.0` on `v1.0.3`; conflicts were textual, see the commit
+messages).
 Upstream 1.2.1 makes Basic logins on an OIDC directory fail as invalid
 credentials; this fork keeps change 1 (the IdP password oracle) on purpose.
 
@@ -194,7 +196,27 @@ An existing top-level "Hromadné"/"Bulk" folder is adopted instead of creating a
 second one. Creation runs under the mailbox-name lock and respects the
 `MaxMailboxes` quota.
 
+## Identity relay: Amazon SES (16)
+
+Amazon SES signs with its own key (Easy DKIM, `d=` our domain), refuses a message
+that already carries two `DKIM-Signature` headers ("Duplicate header"), replaces
+`Message-ID` with `<{id}@email.amazonses.com>` and answers DATA with `250 Ok {id}`.
+A signing condition on the recipient cannot help: `dkimSignDomain` is evaluated
+after `rcpt_to` is cleared.
+
+A relay route (`x:MtaRoute` Relay) whose name starts with `ses-` is therefore an
+*identity relay* (`crates/smtp/src/outbound/identity_relay.rs`):
+
+- the copy sent to the relay leaves out the `DKIM-Signature` fields whose `d=` is the
+  envelope sender's domain; other signatures and the queued message stay as they are;
+- after `250` the relay's id is paired with the original `Message-ID`, logged as a
+  `delivery.delivered` event with `id` = relay id, and POSTed (fire-and-forget,
+  10 s) as JSON `{relay, queueId, from, to[], messageId, relayMessageId}` to
+  `NAMAILU_RELAY_NOTIFY_URL` with `Authorization: Bearer $NAMAILU_RELAY_NOTIFY_TOKEN`.
+  Without both variables nothing is sent. The control plane stores the pair so
+  replies and bounces quoting the SES id find the original message.
+
 ## Build
 
 `Dockerfile.namailu` builds the binary with the features the deployment uses
-(`postgres s3`) on top of the official `stalwartlabs/stalwart:v1.2.1` image.
+(`postgres s3`) on top of the official `stalwartlabs/stalwart:v1.2.3` image.

@@ -188,7 +188,13 @@ pub struct RelayConfig {
     pub tls_implicit: bool,
     pub tls_allow_invalid_certs: bool,
     pub tls_connectors: RelayTlsConnectors,
+    /// naMailu fork (#16): a relay that re-signs and renames the message (Amazon SES):
+    /// our own DKIM signatures are left out and the relay's message id is reported.
+    pub namailu_identity_relay: Option<Box<str>>,
 }
+
+/// naMailu fork (#16): relay routes named `ses-…` re-sign and rename the message.
+pub const NAMAILU_IDENTITY_RELAY_PREFIX: &str = "ses-";
 
 #[derive(Clone)]
 pub enum RelayTlsConnectors {
@@ -425,6 +431,10 @@ impl QueueConfig {
                             }
                         },
                     };
+                    let namailu_identity_relay = route
+                        .name
+                        .starts_with(NAMAILU_IDENTITY_RELAY_PREFIX)
+                        .then(|| route.name.as_str().into());
                     queue.routing_strategy.insert(
                         route.name,
                         RoutingStrategy::Relay(RelayConfig {
@@ -445,6 +455,7 @@ impl QueueConfig {
                             tls_implicit: route.implicit_tls,
                             tls_allow_invalid_certs: route.allow_invalid_certs,
                             tls_connectors,
+                            namailu_identity_relay,
                         }),
                     );
                 }

@@ -1370,6 +1370,7 @@ impl QueuedMessage {
                         capabilities: None,
                         message_blob: &message_blob,
                         recipient_blob,
+                        identity_relay: remote_host.identity_relay(),
                     };
 
                     // Prepare TLS connector

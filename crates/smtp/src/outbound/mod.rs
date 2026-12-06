@@ -27,6 +27,8 @@ pub mod client;
 pub mod dane;
 pub mod delivery;
 pub mod error;
+// naMailu fork (#16): relays that re-sign and rename the message (Amazon SES)
+pub mod identity_relay;
 pub mod local;
 pub mod lookup;
 pub mod mta_sts;
@@ -340,6 +342,15 @@ impl NextHop<'_> {
         match self {
             NextHop::MX { .. } => cfg!(stalwart_tests),
             NextHop::Relay(_) => true,
+        }
+    }
+
+    /// naMailu fork (#16): name of a relay route that re-signs and renames the message.
+    #[inline(always)]
+    fn identity_relay(&self) -> Option<&str> {
+        match self {
+            NextHop::MX { .. } => None,
+            NextHop::Relay(host) => host.namailu_identity_relay.as_deref(),
         }
     }
 

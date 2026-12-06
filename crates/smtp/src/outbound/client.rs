@@ -220,6 +220,15 @@ impl<T: AsyncRead + AsyncWrite + Unpin> SmtpClient<T> {
                 .await?
                 .as_slice(),
         };
+        // naMailu fork (#16): the identity relay signs on its own and refuses a
+        // second signature for the same domain; the queued message keeps ours.
+        let stripped = params.identity_relay.and_then(|_| {
+            super::identity_relay::strip_own_dkim(
+                raw_message,
+                super::identity_relay::sender_domain(&message.message.return_path),
+            )
+        });
+        let raw_message = stripped.as_deref().unwrap_or(raw_message);
 
         tokio::time::timeout(params.conn_strategy.timeout_data, async {
             if let Some(bdat_cmd) = bdat_cmd {

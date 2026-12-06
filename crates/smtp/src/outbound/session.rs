@@ -43,6 +43,8 @@ pub struct SessionParams<'x> {
     pub session_id: u64,
     pub message_blob: &'x OnceCell<Vec<u8>>,
     pub recipient_blob: Option<&'x RecipientBlob>,
+    /// naMailu fork (#16): relay route that re-signs and renames the message.
+    pub identity_relay: Option<&'x str>,
 }
 
 impl MessageWrapper {
@@ -327,6 +329,31 @@ impl MessageWrapper {
                     Ok(response) => {
                         // Mark recipients as delivered
                         if response.code() == 250 {
+                            // naMailu fork (#16): pair the relay's id with ours.
+                            if let Some(relay) = params.identity_relay
+                                && let Some(relay_message_id) =
+                                    super::identity_relay::relay_message_id(&response.message)
+                            {
+                                super::identity_relay::notify(
+                                    params.session_id,
+                                    super::identity_relay::RelayAccepted {
+                                        relay: relay.to_string(),
+                                        queue_id: self.queue_id,
+                                        from: self.message.return_path.to_string(),
+                                        to: accepted_rcpts
+                                            .iter()
+                                            .map(|(rcpt, _, _)| rcpt.address().to_string())
+                                            .collect(),
+                                        message_id: params
+                                            .message_blob
+                                            .get()
+                                            .and_then(|raw| {
+                                                super::identity_relay::message_id(raw)
+                                            }),
+                                        relay_message_id,
+                                    },
+                                );
+                            }
                             for (rcpt, rcpt_idx, status) in accepted_rcpts {
                                 trc::event!(
                                     Delivery(DeliveryEvent::Delivered),
