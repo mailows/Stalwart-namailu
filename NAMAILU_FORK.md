@@ -118,6 +118,13 @@ attempt `scan_pending_gate` checks each due recipient again (`check`, or
 reschedules on an outage. A copy without the binding is held until it expires.
 An alias that expands to other addresses needs its own reservation in the queue.
 
+Since 6 Dec 2026 the final scan may also *delete* the verdict headers
+(`Authentication-Results`, `Received-SPF`, `X-Spam-Status`, `X-Spam-Score`): the
+scanner strips them from authenticated mail, and a redirect of mail from the
+internet carries them, so every such redirect used to be dropped ("Final Sieve DATA
+scan rejected the generated message"). The DATA hook of authenticated SMTP
+(`apply_scan_verdict_headers`, change 9) accepts the same deletions.
+
 ## Delayed send charges the quota at release (8)
 
 A hook that charges per-account quota at RCPT would charge a held message

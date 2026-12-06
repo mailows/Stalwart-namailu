@@ -1602,6 +1602,14 @@ mod namailu_feedback_id_tests {
 }
 
 /// naMailu fork: headers only the scanner may set after the DATA hook.
+/// naMailu fork: verdict headers the scanner may delete from authenticated mail.
+const SCANNER_DELETABLE_VERDICTS: [&[u8]; 4] = [
+    b"Authentication-Results",
+    b"Received-SPF",
+    b"X-Spam-Status",
+    b"X-Spam-Score",
+];
+
 fn is_scanner_header(name: &[u8]) -> bool {
     name.eq_ignore_ascii_case(b"X-Namailu-Scan-Status")
         || name.eq_ignore_ascii_case(b"X-Namailu-Scan-Engine")
@@ -1633,6 +1641,9 @@ fn final_recipients_authorized(original: &[String], final_recipients: &[String])
 /// verdict. A missing verdict or any other change fails closed (`None`).
 fn apply_scan_verdict_headers(raw: &[u8], changes: Vec<Modification>) -> Option<Vec<u8>> {
     let mut additions = Vec::new();
+    // naMailu fork (6 Dec 2026): the scanner strips verdict headers from
+    // authenticated mail; a redirected message carries them from its delivery.
+    let mut delete_verdicts: Vec<&'static [u8]> = Vec::new();
     let mut status_seen = false;
     let mut engine_seen = false;
     for change in changes {
@@ -1655,6 +1666,12 @@ fn apply_scan_verdict_headers(raw: &[u8], changes: Vec<Modification>) -> Option<
             }
             Modification::ChangeHeader { name, value, .. }
                 if value.is_empty() && is_scanner_header(name.as_bytes()) => {}
+            Modification::ChangeHeader { name, value, .. } if value.is_empty() => {
+                let verdict_name = SCANNER_DELETABLE_VERDICTS
+                    .iter()
+                    .find(|allowed| allowed.eq_ignore_ascii_case(name.as_bytes()))?;
+                delete_verdicts.push(verdict_name);
+            }
             _ => return None,
         }
     }
@@ -1678,7 +1695,11 @@ fn apply_scan_verdict_headers(raw: &[u8], changes: Vec<Modification>) -> Option<
             .is_some_and(|byte| *byte == b' ' || *byte == b'\t')
         {
             let colon = line.iter().position(|byte| *byte == b':')?;
-            keep = !is_scanner_header(&line[..colon]);
+            let name = line[..colon].trim_ascii();
+            keep = !is_scanner_header(name)
+                && !delete_verdicts
+                    .iter()
+                    .any(|deleted| deleted.eq_ignore_ascii_case(name));
         }
         if keep {
             output.extend_from_slice(line);
@@ -1744,6 +1765,29 @@ mod namailu_final_scan_tests {
             changes.push(unsafe_change);
             assert!(apply_scan_verdict_headers(raw, changes).is_none());
         }
+    }
+
+    #[test]
+    fn scanner_may_delete_verdict_headers_only() {
+        let raw = b"Authentication-Results: mx; spf=pass\r\n smtp.mailfrom=x\r\nX-Spam-Score: 1\r\nSubject: s\r\n\r\nbody";
+        let mut changes = verdict();
+        for name in ["Authentication-Results", "X-Spam-Score"] {
+            changes.push(Modification::ChangeHeader {
+                index: 1,
+                name: name.into(),
+                value: Vec::new(),
+            });
+        }
+        let output = String::from_utf8(apply_scan_verdict_headers(raw, changes).unwrap()).unwrap();
+        assert!(output.ends_with("Subject: s\r\n\r\nbody"), "{output}");
+        assert!(!output.contains("Authentication-Results") && !output.contains("X-Spam-Score"));
+        let mut subject = verdict();
+        subject.push(Modification::ChangeHeader {
+            index: 1,
+            name: "Subject".into(),
+            value: Vec::new(),
+        });
+        assert!(apply_scan_verdict_headers(raw, subject).is_none());
     }
 
     #[test]

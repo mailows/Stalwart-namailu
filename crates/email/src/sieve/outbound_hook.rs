@@ -149,42 +149,47 @@ fn scan_verdict(raw: &[u8], verdict: &serde_json::Value) -> SieveDataScan {
     }
 }
 
+/// Verdict headers the scanner strips from authenticated mail (forged results must
+/// not travel on). A forwarded copy carries the verdicts of the original delivery.
+const SCANNER_DELETABLE: [&str; 4] = [
+    "Authentication-Results",
+    "Received-SPF",
+    "X-Spam-Status",
+    "X-Spam-Score",
+];
+
+fn is_scan_header(name: &str) -> bool {
+    name.eq_ignore_ascii_case("X-Namailu-Scan-Status")
+        || name.eq_ignore_ascii_case("X-Namailu-Scan-Engine")
+}
+
 /// Only scanner-owned header edits are permitted; never rewrite the body/envelope.
+/// naMailu fork (6 Dec 2026): deleting the verdict headers is allowed too. Before,
+/// every Sieve redirect of mail from the internet was dropped, because the scanner
+/// treats the copy as authenticated and strips `Authentication-Results` & co.
 fn apply_scan_headers(raw: &[u8], verdict: &serde_json::Value) -> Option<Vec<u8>> {
     if verdict.get("action")?.as_str()? != "accept" {
         return None;
     }
-    let mut output = Vec::with_capacity(raw.len() + 128);
-    let mut skip = false;
-    let mut offset = 0;
-    let mut body_offset = None;
-    for line in raw.split_inclusive(|byte| *byte == b'\n') {
-        offset += line.len();
-        if line == b"\r\n" || line == b"\n" {
-            body_offset = Some(offset);
-            break;
-        }
-        if !line.starts_with(b" ") && !line.starts_with(b"\t") {
-            let colon = line.iter().position(|byte| *byte == b':')?;
-            let name = std::str::from_utf8(&line[..colon]).ok()?;
-            skip = name.eq_ignore_ascii_case("X-Namailu-Scan-Status")
-                || name.eq_ignore_ascii_case("X-Namailu-Scan-Engine");
-        }
-        if !skip {
-            output.extend_from_slice(line);
-        }
-    }
+    let mut delete_verdicts: Vec<&str> = Vec::new();
+    let mut added = Vec::new();
     let mut added_status = false;
     let mut added_engine = false;
     for modification in verdict.get("modifications")?.as_array()? {
         let name = modification.get("name")?.as_str()?;
-        if !name.eq_ignore_ascii_case("X-Namailu-Scan-Status")
-            && !name.eq_ignore_ascii_case("X-Namailu-Scan-Engine")
-        {
-            return None;
-        }
         match modification.get("type")?.as_str()? {
-            "deleteHeader" => {}
+            "deleteHeader" => {
+                if is_scan_header(name) {
+                    // Scan headers are always replaced below.
+                } else if let Some(verdict_name) = SCANNER_DELETABLE
+                    .iter()
+                    .find(|allowed| allowed.eq_ignore_ascii_case(name))
+                {
+                    delete_verdicts.push(verdict_name);
+                } else {
+                    return None;
+                }
+            }
             "addHeader" => {
                 let value = modification.get("value")?.as_str()?;
                 if name.eq_ignore_ascii_case("X-Namailu-Scan-Status") {
@@ -197,19 +202,47 @@ fn apply_scan_headers(raw: &[u8], verdict: &serde_json::Value) -> Option<Vec<u8>
                         return None;
                     }
                     added_status = true;
-                } else {
+                } else if name.eq_ignore_ascii_case("X-Namailu-Scan-Engine") {
                     if added_engine || value != "clamav" {
                         return None;
                     }
                     added_engine = true;
+                } else {
+                    return None;
                 }
-                output.extend_from_slice(format!("{name}: {value}\r\n").as_bytes());
+                added.push(format!("{name}: {value}\r\n"));
             }
             _ => return None,
         }
     }
     if !added_status || !added_engine {
         return None;
+    }
+
+    let mut output = Vec::with_capacity(raw.len() + 128);
+    let mut skip = false;
+    let mut offset = 0;
+    let mut body_offset = None;
+    for line in raw.split_inclusive(|byte| *byte == b'\n') {
+        offset += line.len();
+        if line == b"\r\n" || line == b"\n" {
+            body_offset = Some(offset);
+            break;
+        }
+        if !line.starts_with(b" ") && !line.starts_with(b"\t") {
+            let colon = line.iter().position(|byte| *byte == b':')?;
+            let name = std::str::from_utf8(&line[..colon]).ok()?.trim();
+            skip = is_scan_header(name)
+                || delete_verdicts
+                    .iter()
+                    .any(|deleted| deleted.eq_ignore_ascii_case(name));
+        }
+        if !skip {
+            output.extend_from_slice(line);
+        }
+    }
+    for header in added {
+        output.extend_from_slice(header.as_bytes());
     }
     output.extend_from_slice(b"\r\n");
     output.extend_from_slice(&raw[body_offset?..]);
@@ -230,6 +263,27 @@ mod tests {
         ]});
         let output = apply_scan_headers(raw, &verdict).unwrap();
         assert_eq!(output, b"Subject: final\r\nX-Namailu-Scan-Status: unscannable_encrypted\r\nX-Namailu-Scan-Engine: clamav\r\n\r\nbody\xff");
+    }
+
+    #[test]
+    fn forwarded_copy_drops_verdict_headers_but_nothing_else() {
+        let raw = b"Authentication-Results: mx; dkim=pass\r\n header.d=x\r\nReceived-SPF: pass\r\nX-Spam-Status: No\r\nSubject: fwd\r\nX-Namailu-Scan-Status: clean\r\n\r\nbody";
+        let verdict = serde_json::json!({"action": "accept", "modifications": [
+            {"type": "deleteHeader", "name": "X-Namailu-Scan-Status", "index": 1},
+            {"type": "deleteHeader", "name": "Authentication-Results", "index": 1},
+            {"type": "deleteHeader", "name": "Received-SPF", "index": 1},
+            {"type": "deleteHeader", "name": "X-Spam-Status", "index": 1},
+            {"type": "addHeader", "name": "X-Namailu-Scan-Status", "value": "clean"},
+            {"type": "addHeader", "name": "X-Namailu-Scan-Engine", "value": "clamav"}
+        ]});
+        let output = apply_scan_headers(raw, &verdict).unwrap();
+        assert_eq!(output, b"Subject: fwd\r\nX-Namailu-Scan-Status: clean\r\nX-Namailu-Scan-Engine: clamav\r\n\r\nbody");
+        let other = serde_json::json!({"action": "accept", "modifications": [
+            {"type": "deleteHeader", "name": "Subject", "index": 1},
+            {"type": "addHeader", "name": "X-Namailu-Scan-Status", "value": "clean"},
+            {"type": "addHeader", "name": "X-Namailu-Scan-Engine", "value": "clamav"}
+        ]});
+        assert!(apply_scan_headers(raw, &other).is_none());
     }
 
     #[test]
