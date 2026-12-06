@@ -6,24 +6,33 @@
 
 pub mod copy;
 pub mod get;
+pub mod permissions;
 pub mod props;
+pub mod shared;
 pub mod sync;
 pub mod write;
 
+use self::permissions::FolderPermissions;
 use self::props::{EXTENDED_PROPS, FolderProp, change_time};
+use self::shared::Face;
 use super::context::{EwsContext, MailboxOwner};
 use super::filter::PropValue;
 use crate::{
+    access::WriteOp,
     cache::ExchangeCacheFetch,
     folders::{
-        ContainerClass, FolderEntry, FolderNode, FolderTree, SpecialFolder, access::ViewRights,
+        ContainerClass, FolderEntry, FolderNode, FolderTree, SpecialFolder, WritableFolder,
+        access::{ItemWrite, ViewRights},
         rights::FolderRights,
+        shared::{group_root, is_listed, shared_root},
     },
     mapi::{emsmdb::store::StoreGuids, ids::MapiId},
     store::{FolderKind, FolderRef},
 };
 use ahash::AHashMap;
-use common::{GroupwareResources, Server, cache::exchange::ExchangeAccountCache};
+use common::{
+    GroupwareResources, Server, auth::AccessToken, cache::exchange::ExchangeAccountCache,
+};
 use email::cache::MessageCacheFetch;
 use exchange_proto::{
     common::base64::{base64_encode_into, base64_encoded_len},
@@ -48,6 +57,7 @@ use std::{borrow::Cow, sync::Arc};
 use types::{collection::SyncCollection, keyword::SEEN, type_state::DataType};
 
 const FOLDER_NOT_FOUND: &str = "The specified folder could not be found in the store.";
+const ACCESS_DENIED: &str = "The access token does not grant access to this folder.";
 const ID_MALFORMED: &str = "Id is malformed.";
 const SAVED_FOLDER_NOT_FOUND: &str = "The folder to save the item in could not be found.";
 const PARENT_FOLDER_NOT_FOUND: &str = "The parent folder could not be found.";
@@ -94,6 +104,12 @@ pub(crate) async fn resolve_folder<'t>(
         FolderSelector::Id(id) => match EwsObjectId::decode(id.id.as_str()) {
             Some(EwsObjectId::Folder { account, kind, id }) => {
                 match FolderNode::from_object_id(kind, id) {
+                    Some(node) if account == ctx.account.account_id && node == shared_root() => {
+                        return Ok(Err(Status::error(
+                            ResponseCode::ErrorAccessDenied,
+                            ACCESS_DENIED,
+                        )));
+                    }
                     Some(node) if account == ctx.account.account_id => node,
                     _ => return Ok(Err(folder_not_found())),
                 }
@@ -150,7 +166,7 @@ pub(crate) fn removed_folder_status(
     else {
         return None;
     };
-    let node = FolderNode::from_object_id(kind, id)?;
+    let node = FolderNode::from_object_id(kind, id).filter(|node| *node != shared_root())?;
     let missing = match node {
         FolderNode::Special(special) => tree.special(special),
         node => tree.get(node),
@@ -249,7 +265,7 @@ pub(crate) fn folder_id(account_id: u32, node: FolderNode, change_id: u64) -> Fo
     }
 }
 
-fn special_of(name: DistinguishedFolderName) -> Option<SpecialFolder> {
+pub(crate) fn special_of(name: DistinguishedFolderName) -> Option<SpecialFolder> {
     Some(match name {
         DistinguishedFolderName::Root => SpecialFolder::Root,
         DistinguishedFolderName::Msgfolderroot => SpecialFolder::IpmSubtree,
@@ -300,7 +316,8 @@ fn distinguished_of(special: SpecialFolder) -> Option<DistinguishedFolderName> {
         | SpecialFolder::Schedule
         | SpecialFolder::Shortcuts
         | SpecialFolder::DeferredAction
-        | SpecialFolder::SpoolerQueue => return None,
+        | SpecialFolder::SpoolerQueue
+        | SpecialFolder::SharedFolders => return None,
     })
 }
 
@@ -317,7 +334,8 @@ impl FolderFieldSet {
     const UNREAD: u32 = 1 << 6;
     const RIGHTS: u32 = 1 << 7;
     const DISTINGUISHED: u32 = 1 << 8;
-    const EXTENDED_SHIFT: usize = 9;
+    const PERMISSIONS: u32 = 1 << 9;
+    const EXTENDED_SHIFT: usize = 10;
     const EXTENDED: u32 = ((1 << EXTENDED_PROPS.len()) - 1) << Self::EXTENDED_SHIFT;
     const EXTENDED_COUNTS: u32 = {
         let mut mask = 0;
@@ -353,7 +371,7 @@ impl FolderFieldSet {
         mask
     };
     const DEFAULT: u32 = Self::ID | Self::NAME | Self::TOTAL | Self::CHILDREN | Self::UNREAD;
-    const ALL: u32 = Self::DEFAULT | Self::PARENT | Self::CLASS | Self::RIGHTS;
+    const ALL: u32 = Self::DEFAULT | Self::PARENT | Self::CLASS | Self::RIGHTS | Self::PERMISSIONS;
 
     pub fn from_shape(shape: &FolderShape<'_>) -> Self {
         let mut fields = match shape.base {
@@ -386,6 +404,7 @@ impl FolderFieldSet {
             UnindexedField::FolderUnreadCount => Self::UNREAD,
             UnindexedField::FolderEffectiveRights => Self::RIGHTS,
             UnindexedField::FolderDistinguishedFolderId => Self::DISTINGUISHED,
+            UnindexedField::FolderPermissionSet => Self::PERMISSIONS,
             _ => 0,
         }
     }
@@ -603,10 +622,13 @@ impl FolderEntryIds {
 pub(crate) struct FolderRenderer<'t> {
     pub tree: &'t FolderTree,
     pub access: &'t ViewRights,
+    pub caller: &'t AccessToken,
     pub account_id: u32,
     pub fields: FolderFieldSet,
     pub counts: FolderCounts,
     pub entry_ids: Option<FolderEntryIds>,
+    pub permissions: Option<FolderPermissions>,
+    pub face: Face<'t>,
 }
 
 impl<'t> FolderRenderer<'t> {
@@ -616,10 +638,18 @@ impl<'t> FolderRenderer<'t> {
         if fields.has(FolderFieldSet::ID) {
             out.folder_id = Some(folder_id(self.account_id, entry.node, entry.change_id));
         }
-        if fields.has(FolderFieldSet::PARENT)
-            && let Some(parent) = entry.parent.and_then(|parent| self.tree.get(parent))
-        {
-            out.parent_folder_id = Some(folder_id(self.account_id, parent.node, parent.change_id));
+        if fields.has(FolderFieldSet::PARENT) {
+            out.parent_folder_id = match &self.face {
+                Face::Group { root, .. } if entry.node == group_root() => Some((*root).clone()),
+                Face::Group { .. } if lifts_to_group_root(entry) => self
+                    .tree
+                    .get(group_root())
+                    .map(|parent| folder_id(self.account_id, parent.node, parent.change_id)),
+                _ => entry
+                    .parent
+                    .and_then(|parent| self.tree.get(parent))
+                    .map(|parent| folder_id(self.account_id, parent.node, parent.change_id)),
+            };
         }
         if fields.has(FolderFieldSet::CLASS) {
             let class = entry.class.as_str();
@@ -628,7 +658,7 @@ impl<'t> FolderRenderer<'t> {
             }
         }
         if fields.has(FolderFieldSet::NAME) {
-            out.display_name = Some(Cow::Borrowed(&entry.name));
+            out.display_name = Some(Cow::Borrowed(self.display_name(entry)));
         }
         let kind = FolderVariant::of(entry);
         if fields.needs_counts() {
@@ -643,16 +673,20 @@ impl<'t> FolderRenderer<'t> {
             }
         }
         if fields.has(FolderFieldSet::CHILDREN) {
-            out.child_folder_count = Some(saturating_i32(self.tree.children(entry.node).count()));
+            out.child_folder_count = Some(saturating_i32(self.child_count(entry)));
         }
         if fields.has(FolderFieldSet::RIGHTS) {
-            out.effective_rights = Some(match self.access {
+            let rights = match self.access {
                 ViewRights::Delegate(rights) => delegate_effective_rights(rights.of(entry.node)),
                 _ => owner_effective_rights(entry.node),
-            });
+            };
+            out.effective_rights = Some(restrict_effective_rights(rights, self.caller, entry));
         }
-        if fields.has(FolderFieldSet::DISTINGUISHED) {
+        if fields.has(FolderFieldSet::DISTINGUISHED) && !matches!(self.face, Face::Group { .. }) {
             out.distinguished_folder_id = entry.special.and_then(distinguished_of);
+        }
+        if let Some(permissions) = &self.permissions {
+            out.permission_set = permissions.render(entry.node, kind == FolderVariant::Calendar);
         }
         if fields.has(FolderFieldSet::EXTENDED) {
             out.extended_property = Some(Repeated(
@@ -676,6 +710,40 @@ impl<'t> FolderRenderer<'t> {
         kind.wrap(out)
     }
 
+    fn display_name(&self, entry: &'t FolderEntry) -> &'t str {
+        match self.face {
+            Face::Group { name, .. } if entry.node == group_root() => name,
+            _ => &entry.name,
+        }
+    }
+
+    fn child_count(&self, entry: &FolderEntry) -> usize {
+        match self.face {
+            Face::Own { groups } if entry.node == shared_root() => groups,
+            Face::Own { groups } if entry.special == Some(SpecialFolder::IpmSubtree) => {
+                self.tree.children(entry.node).count() + usize::from(groups > 0)
+            }
+            Face::Group { .. } if entry.node == group_root() => self
+                .tree
+                .descendants(group_root())
+                .filter(|child| is_listed(child) && lifts_to_group_root(child))
+                .count(),
+            Face::Group { .. } => self
+                .tree
+                .children(entry.node)
+                .filter(|child| is_listed(child))
+                .count(),
+            Face::Plain | Face::Own { .. } => self.tree.children(entry.node).count(),
+        }
+    }
+
+    fn has_children(&self, entry: &FolderEntry) -> bool {
+        match self.face {
+            Face::Plain => self.tree.children(entry.node).next().is_some(),
+            Face::Own { .. } | Face::Group { .. } => self.child_count(entry) > 0,
+        }
+    }
+
     fn extended_text(&self, entry: &'t FolderEntry, prop: FolderProp) -> Option<Cow<'t, str>> {
         match prop {
             FolderProp::EntryId => self.entry_ids.as_ref()?.base64(entry.node).map(Cow::Owned),
@@ -687,7 +755,7 @@ impl<'t> FolderRenderer<'t> {
         Some(match prop {
             FolderProp::EntryId => return None,
             FolderProp::AttrHidden => PropValue::Bool(false),
-            FolderProp::DisplayName => PropValue::Text(&entry.name),
+            FolderProp::DisplayName => PropValue::Text(self.display_name(entry)),
             FolderProp::Class => {
                 let class = entry.class.as_str();
                 if class.is_empty() {
@@ -695,12 +763,10 @@ impl<'t> FolderRenderer<'t> {
                 }
                 PropValue::Text(class)
             }
-            FolderProp::ChildCount => PropValue::Int(
-                i64::try_from(self.tree.children(entry.node).count()).unwrap_or(i64::MAX),
-            ),
-            FolderProp::Subfolders => {
-                PropValue::Bool(self.tree.children(entry.node).next().is_some())
+            FolderProp::ChildCount => {
+                PropValue::Int(i64::try_from(self.child_count(entry)).unwrap_or(i64::MAX))
             }
+            FolderProp::Subfolders => PropValue::Bool(self.has_children(entry)),
             FolderProp::TotalCount => {
                 PropValue::Int(i64::try_from(self.counts.of(entry.node).0).unwrap_or(i64::MAX))
             }
@@ -712,6 +778,10 @@ impl<'t> FolderRenderer<'t> {
             }
         })
     }
+}
+
+fn lifts_to_group_root(entry: &FolderEntry) -> bool {
+    matches!(entry.parent, Some(FolderNode::Special(_)) | None)
 }
 
 fn owner_effective_rights(node: FolderNode) -> EffectiveRights {
@@ -743,6 +813,28 @@ pub(crate) fn delegate_effective_rights(rights: FolderRights) -> EffectiveRights
         modify: owner,
         read: Some(rights.reads_items()),
         view_private_items: Some(false),
+    }
+}
+
+fn restrict_effective_rights(
+    rights: EffectiveRights,
+    access_token: &AccessToken,
+    entry: &FolderEntry,
+) -> EffectiveRights {
+    let folder = |op| WritableFolder::permits_node(access_token, entry.node, op);
+    let gate = |right: Option<bool>, permitted: bool| right.map(|right| right && permitted);
+    EffectiveRights {
+        create_contents: gate(
+            rights.create_contents,
+            ItemWrite::Create.permitted(access_token, entry.node),
+        ),
+        create_hierarchy: gate(
+            rights.create_hierarchy,
+            WritableFolder::from_class(&entry.class).permitted(access_token, WriteOp::Create),
+        ),
+        delete: gate(rights.delete, folder(WriteOp::Destroy)),
+        modify: gate(rights.modify, folder(WriteOp::Update)),
+        ..rights
     }
 }
 

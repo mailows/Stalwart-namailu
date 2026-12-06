@@ -15,7 +15,8 @@ use super::{
     },
 };
 use crate::{
-    folders::{ExchangeFolders, FolderNode, FolderTree},
+    access::{WriteOp, allows_write, may_import_invitation},
+    folders::{ExchangeFolders, FolderTree, shared::FolderOwner},
     groupware_write::{
         MeetingError, MeetingOutcome, MeetingReply, MeetingResponse, UnchangedReply,
         respond_to_meeting, uid_events,
@@ -55,7 +56,7 @@ use groupware::{
     scheduling::ItipError,
 };
 use jiff::Timestamp;
-use registry::schema::enums::Permission;
+use smallvec::SmallVec;
 use std::sync::Arc;
 use store::{ValueKey, roaring::RoaringBitmap};
 use tokio::sync::OnceCell;
@@ -64,6 +65,7 @@ use types::{
     collection::{Collection, SyncCollection},
     field::EmailField,
     special_use::SpecialUse,
+    type_state::DataType,
 };
 use utils::sanitize_email;
 
@@ -128,19 +130,52 @@ impl EasMeetingResponse for Server {
                 ));
             }
         };
-        let responder = Responder {
-            server: self,
-            ctx,
-            tree: OnceCell::new(),
-            resources: OnceCell::new(),
-            account_info: OnceCell::new(),
-        };
-        let mut answers = Vec::with_capacity(request.requests.len());
-        for item in &request.requests {
-            answers.push(responder.answer(item).await?);
+        let owners = request
+            .requests
+            .iter()
+            .map(|item| {
+                item.collection_id
+                    .as_deref()
+                    .and_then(|collection_id| ctx.resolve_collection(collection_id))
+                    .map(|scoped| scoped.owner)
+            })
+            .collect::<SmallVec<[Option<FolderOwner>; 8]>>();
+        let mut answers = request
+            .requests
+            .iter()
+            .map(|_| Answered::status(MeetingResponseStatus::INVALID_REQUEST))
+            .collect::<Vec<_>>();
+        let mut accounts: SmallVec<[FolderOwner; 2]> = SmallVec::new();
+        for owner in owners.iter().flatten() {
+            if !accounts.contains(owner) {
+                accounts.push(*owner);
+            }
         }
-        if let Err(err) = responder.retire(&answers).await {
-            trc::error!(err.details("Failed to move answered meeting requests to Deleted Items"));
+        for owner in accounts {
+            let Some(scoped) = ctx.scoped(owner) else {
+                continue;
+            };
+            let responder = Responder {
+                server: self,
+                ctx: &scoped,
+                tree: OnceCell::new(),
+                resources: OnceCell::new(),
+                account_info: OnceCell::new(),
+            };
+            let mut retired = SmallVec::<[EasServerId; 8]>::new();
+            for ((item, item_owner), answer) in
+                request.requests.iter().zip(&owners).zip(&mut answers)
+            {
+                if *item_owner == Some(owner) {
+                    *answer = responder.answer(item).await?;
+                    retired.extend(answer.request);
+                }
+            }
+            if let Err(err) = responder.retire(&retired).await {
+                trc::error!(
+                    err.details("Failed to move answered meeting requests to Deleted Items")
+                );
+            }
         }
         let response = MeetingResponseResponse {
             results: request
@@ -164,7 +199,11 @@ impl Responder<'_> {
         let Some(target) = self.target(item).await? else {
             return Ok(Answered::status(MeetingResponseStatus::INVALID_REQUEST));
         };
-        let Some(request) = item.request_id.as_deref().and_then(EasServerId::decode) else {
+        let Some(request) = item
+            .request_id
+            .as_deref()
+            .and_then(|request_id| self.ctx.decode_server_id(request_id))
+        else {
             return Ok(Answered::status(MeetingResponseStatus::INVALID_REQUEST));
         };
         let instance = match item.instance_id {
@@ -237,13 +276,7 @@ impl Responder<'_> {
         let mut answered = match outcome {
             Ok(MeetingOutcome::Updated) if reply != MeetingReply::Decline => Answered {
                 status: MeetingResponseStatus::SUCCESS,
-                calendar_id: Some(
-                    EasServerId {
-                        container: calendar_id,
-                        id: document_id,
-                    }
-                    .encode(),
-                ),
+                calendar_id: Some(self.ctx.server_id(calendar_id, document_id)),
                 request: None,
             },
             Ok(MeetingOutcome::Updated | MeetingOutcome::Deleted) => {
@@ -262,8 +295,10 @@ impl Responder<'_> {
         Ok(answered)
     }
 
-    async fn retire(&self, answers: &[Answered]) -> trc::Result<()> {
-        if answers.iter().all(|answer| answer.request.is_none()) {
+    async fn retire(&self, requests: &[EasServerId]) -> trc::Result<()> {
+        if requests.is_empty()
+            || !allows_write(&self.ctx.access_token, DataType::Email, WriteOp::Update)
+        {
             return Ok(());
         }
         let account_id = self.ctx.account_id;
@@ -278,7 +313,7 @@ impl Responder<'_> {
             let mut edits = MailEdits::new(account_id);
             let mut planned = RoaringBitmap::new();
             let mut queued = false;
-            for request in answers.iter().filter_map(|answer| answer.request) {
+            for request in requests {
                 if planned.insert(request.id)
                     && let Some(data) = cache.message_data(request.id)
                 {
@@ -310,7 +345,7 @@ impl Responder<'_> {
             .collection_id
             .as_deref()
             .filter(|_| item.long_id.is_none())
-            .and_then(FolderNode::from_eas_collection_id)
+            .and_then(|collection_id| self.ctx.collection_node(collection_id))
         else {
             return Ok(None);
         };
@@ -428,10 +463,7 @@ impl Responder<'_> {
         const INVALID: MeetingResponseStatus = MeetingResponseStatus::INVALID_REQUEST;
         let account_id = self.ctx.account_id;
         let access_token = &self.ctx.access_token;
-        if !(self.server.core.groupware.itip_enabled
-            && access_token.is_member(account_id)
-            && access_token.has_permission(Permission::CalendarSchedulingReceive))
-        {
+        if !may_import_invitation(self.server, access_token, account_id) {
             return Ok(Err(INVALID));
         }
         let Some(sender) = meta

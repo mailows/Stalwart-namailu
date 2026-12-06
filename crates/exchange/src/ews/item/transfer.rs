@@ -12,6 +12,7 @@ use super::{
     write::{Placed, Placement, destination, place_or_remove},
 };
 use crate::{
+    access::{WriteOp, allows_write},
     ews::{
         context::{EwsCaller, EwsContext},
         folder::{cross_mailbox_status, crosses_mailbox},
@@ -19,20 +20,19 @@ use crate::{
     },
     folders::access::{ItemWrite, LogonAccess},
     mail::CopyOutcome,
+    mail_copy::{AcrossCopied, AcrossCopy, copy_across},
 };
 use common::Server;
-use email::{
-    cache::{MessageCacheFetch, email::MessageCacheAccess},
-    message::copy::{CopyMessageError, CopySources, EmailCopy},
-};
+use email::cache::{MessageCacheFetch, email::MessageCacheAccess};
 use exchange_proto::{
     ews::types::ids::{BaseItemId, TargetFolderId},
     ids::ews::EwsObjectId,
 };
+use std::mem;
 #[cfg(stalwart_tests)]
 use std::sync::atomic::{AtomicBool, Ordering};
 use store::roaring::RoaringBitmap;
-use types::keyword::Keyword;
+use types::{keyword::Keyword, type_state::DataType};
 
 #[cfg(stalwart_tests)]
 pub static FAIL_REMOVAL: AtomicBool = AtomicBool::new(false);
@@ -126,6 +126,12 @@ pub(super) async fn transfer_mail(
         Ok(to) if !may_write_mailbox(destination_ctx, to, ItemWrite::Create) => {
             Err(ItemError::Forbidden.status())
         }
+        Ok(_)
+            if placement == Placement::Move
+                && !allows_write(&ctx.caller, DataType::Email, WriteOp::Destroy) =>
+        {
+            Err(ItemError::Forbidden.status())
+        }
         Ok(_) if mail > usize::try_from(cap).unwrap_or(usize::MAX) => {
             Err(ItemError::TooManyItems.status())
         }
@@ -202,50 +208,32 @@ pub(super) async fn transfer_mail(
     }
 
     let destination_id = destination_ctx.account.account_id;
-    let destination_account = server.account(destination_id).await?;
-    // SPDX-SnippetBegin
-    // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
-    // SPDX-License-Identifier: LicenseRef-SEL
-    #[cfg(feature = "enterprise")]
-    let mut tenant_budget = server.tenant_quota_budget(&destination_account).await?;
-    // SPDX-SnippetEnd
-    let mut sources = CopySources::new(
+    let copies = copy_across(
+        server,
         ctx.account.account_id,
+        destination_id,
         checked
-            .iter()
-            .map(|checked| checked.item.document_id)
+            .iter_mut()
+            .map(|checked| AcrossCopy {
+                document_id: checked.item.document_id,
+                to,
+                keywords: mem::take(&mut checked.keywords),
+                received_at: checked.received_at,
+            })
             .collect(),
-    );
+        caller.session.session_id,
+    )
+    .await?;
     let mut existing = Vec::new();
     let mut copied = Vec::with_capacity(checked.len());
-    for checked in checked {
-        let Some(source) = sources.take(server, checked.item.document_id).await? else {
-            fail(&mut placed, checked.slot, ItemError::NotFound);
-            continue;
-        };
-        match server
-            .copy_message(
-                source,
-                &destination_account,
-                // SPDX-SnippetBegin
-                // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
-                // SPDX-License-Identifier: LicenseRef-SEL
-                #[cfg(feature = "enterprise")]
-                &mut tenant_budget,
-                // SPDX-SnippetEnd
-                vec![to],
-                checked.keywords,
-                checked.received_at,
-                None,
-                caller.session.session_id,
-            )
-            .await?
-        {
-            Ok(_) => copied.push((checked.slot, checked.item)),
-            Err(CopyMessageError::AlreadyExists(document_id)) => {
+    for (checked, outcome) in checked.into_iter().zip(copies) {
+        match outcome {
+            AcrossCopied::Created(_) => copied.push((checked.slot, checked.item)),
+            AcrossCopied::Existing(document_id) => {
                 existing.push((checked.slot, checked.item, document_id))
             }
-            Err(CopyMessageError::OverQuota) => fail(&mut placed, checked.slot, ItemError::Quota),
+            AcrossCopied::OverQuota => fail(&mut placed, checked.slot, ItemError::Quota),
+            AcrossCopied::NotFound => fail(&mut placed, checked.slot, ItemError::NotFound),
         }
     }
 

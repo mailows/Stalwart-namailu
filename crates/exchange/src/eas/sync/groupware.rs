@@ -13,11 +13,12 @@ use super::{
     estimate::FolderProbe,
     filter_cutoff,
     groupware_write::GroupwareWriter,
-    initial_key, missing_reply, resolve_key, server_id,
+    initial_key, missing_reply, resolve_key,
     state::{ClientView, CollectionOptions, SupportedFields},
     window_size, write_folder,
 };
 use crate::{
+    access::{WriteOp, allows_write},
     eas::{
         context::{EasContext, EasDataKind},
         convert::{body::BodyChoice, email::NATIVE_PLAIN},
@@ -51,10 +52,7 @@ use exchange_proto::{
         tokens::ProtocolVersion,
         types::Class,
     },
-    ids::{
-        eas::{EasServerId, EasSyncKey},
-        essdn::OrgDn,
-    },
+    ids::{eas::EasSyncKey, essdn::OrgDn},
 };
 use futures::{StreamExt, TryStreamExt, stream};
 use groupware::{
@@ -166,6 +164,13 @@ impl GroupwareKind {
         match self {
             GroupwareKind::Calendar | GroupwareKind::Tasks => EasDataKind::Calendar,
             GroupwareKind::Contacts => EasDataKind::Contacts,
+        }
+    }
+
+    pub fn item_data_type(self) -> DataType {
+        match self {
+            GroupwareKind::Calendar | GroupwareKind::Tasks => DataType::CalendarEvent,
+            GroupwareKind::Contacts => DataType::ContactCard,
         }
     }
 
@@ -890,7 +895,7 @@ pub(super) async fn sync_groupware(
     }
 
     let archive = server
-        .eas_folder_state(ctx.account_id, ctx.device.slot, folder)
+        .eas_folder_state(ctx.device_account, ctx.device.slot, ctx.owner(), folder)
         .await?;
     let state = match &archive {
         Some(archive) => Some(
@@ -1028,7 +1033,8 @@ pub(super) async fn sync_groupware(
         for command in commands {
             let reply = match command {
                 ClientCommand::Fetch { server_id } => {
-                    let document_id = EasServerId::decode(server_id)
+                    let document_id = ctx
+                        .decode_server_id(server_id)
                         .filter(|id| id.container == folder.id && view.shows(id.id))
                         .map(|id| id.id);
                     fetches.push((result.replies.len(), document_id));
@@ -1107,7 +1113,7 @@ pub(super) async fn sync_groupware(
                 let added = matches!(item, ServerItem::Add(_));
                 match loaded.try_next().await?.flatten() {
                     Some(loaded) if scope.includes(&loaded) => OutItem::Put {
-                        server_id: server_id(folder.id, document_id),
+                        server_id: ctx.server_id(folder.id, document_id),
                         item: Box::new(loaded),
                         added,
                     },
@@ -1118,17 +1124,19 @@ pub(super) async fn sync_groupware(
                     }
                     Some(_) => {
                         view.hide_changed(document_id);
-                        OutItem::SoftDelete(server_id(folder.id, document_id))
+                        OutItem::SoftDelete(ctx.server_id(folder.id, document_id))
                     }
                     None => {
                         view.withdraw_changed(document_id);
-                        OutItem::Delete(server_id(folder.id, document_id))
+                        OutItem::Delete(ctx.server_id(folder.id, document_id))
                     }
                 }
             }
-            ServerItem::Delete(document_id) => OutItem::Delete(server_id(folder.id, document_id)),
+            ServerItem::Delete(document_id) => {
+                OutItem::Delete(ctx.server_id(folder.id, document_id))
+            }
             ServerItem::SoftDelete(document_id) => {
-                OutItem::SoftDelete(server_id(folder.id, document_id))
+                OutItem::SoftDelete(ctx.server_id(folder.id, document_id))
             }
         });
     }
@@ -1212,6 +1220,7 @@ pub(super) async fn sync_virtual_list(
         || !commands
             .iter()
             .any(|command| matches!(command, ClientCommand::Add { .. }))
+        || !allows_write(&ctx.access_token, kind.item_data_type(), WriteOp::Create)
     {
         return Ok(empty_collection(job, result));
     }

@@ -8,7 +8,7 @@ use super::{
     EmailIds, ItemError, MailItem,
     attach::with_attachments,
     get::Target as ItemTarget,
-    id_only, mail_allowed, may_write_mailbox,
+    id_only, mail_allowed, mailbox_node, may_write_mailbox,
     props::{ItemProp, is_carried, is_ignored_tag},
     send::{SubmitSource, default_folder, sent_destination, submit_status},
     update::{
@@ -658,6 +658,7 @@ async fn create_one(
                     message: Outgoing::Composed {
                         raw,
                         save_copy: save_copy.map(|mailbox_id| SaveCopy {
+                            account_id: ctx.account.account_id,
                             mailbox_id,
                             carried: (!carried.is_empty()).then_some(carried),
                         }),
@@ -783,7 +784,8 @@ impl<'x> SentFolder<'x> {
         let Some(Some((ids, mailbox_id))) = &self.resolved else {
             return;
         };
-        if !may_write_mailbox(ctx, *mailbox_id, ItemWrite::Create) {
+        let node = mailbox_node(*mailbox_id);
+        if !ctx.access.of(node).contains(ItemWrite::Create.needs(node)) {
             return;
         }
         for raw in copies.messages() {

@@ -17,6 +17,7 @@ use super::{
     table::RowCache,
 };
 use crate::{
+    access::restrict_data_types,
     cache::ExchangeCacheFetch,
     ews::delegate::Representing,
     folders::{ExchangeFolders, FolderNode, FolderTree},
@@ -40,6 +41,7 @@ use exchange_proto::mapi::{
     },
     rpc_ext::decode_single_buffer,
 };
+use groupware::calendar::attendee_view::AttendeeViewResolver;
 use smallvec::SmallVec;
 use std::sync::Arc;
 use types::type_state::DataType;
@@ -152,6 +154,7 @@ pub struct RopContext<'x, 'o> {
     account_info: Option<AccountInfo>,
     pub(crate) representing: Representing,
     pub completed_searches: SmallVec<[(u32, MapiId); 1]>,
+    pub(super) attendee_views: AttendeeViewResolver,
 }
 
 #[derive(Clone)]
@@ -487,7 +490,7 @@ pub async fn run(
         Err(err) => return Ok(Outcome::Error(err.error_code())),
     };
     let mut types = Bitmap::<DataType>::all();
-    request.access_token.restrict_data_types(&mut types);
+    restrict_data_types(request.access_token, &mut types);
     let at_max = execute.max_rop_out >= limits.output_budget_max;
     let account_id = state.account_id;
     let mut ctx = RopContext {
@@ -506,6 +509,7 @@ pub async fn run(
         account_info: None,
         representing: Representing::default(),
         completed_searches: SmallVec::new(),
+        attendee_views: AttendeeViewResolver::default(),
     };
     let mut logons = ctx.state.logon_kinds();
     let mut rops = buffer.rops();

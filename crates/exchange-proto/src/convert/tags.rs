@@ -26,6 +26,11 @@ pub const SENT_REPRESENTING_EMAIL_ADDRESS: PropId = PropId(0x0065);
 pub const RECEIVED_REPRESENTING_ADDRESS_TYPE: PropId = PropId(0x0077);
 pub const RECEIVED_REPRESENTING_EMAIL_ADDRESS: PropId = PropId(0x0078);
 pub const RECEIVED_REPRESENTING_SEARCH_KEY: PropId = PropId(0x0052);
+pub const RECEIVED_BY_ENTRY_ID: PropId = PropId(0x003F);
+pub const RECEIVED_BY_NAME: PropId = PropId(0x0040);
+pub const RECEIVED_BY_SEARCH_KEY: PropId = PropId(0x0051);
+pub const RECEIVED_BY_ADDRESS_TYPE: PropId = PropId(0x0075);
+pub const RECEIVED_BY_EMAIL_ADDRESS: PropId = PropId(0x0076);
 pub const TNEF_CORRELATION_KEY: PropId = PropId(0x007F);
 pub const SENDER_ENTRY_ID: PropId = PropId(0x0C19);
 pub const SENDER_NAME: PropId = PropId(0x0C1A);
@@ -78,6 +83,8 @@ pub const OBJECT_TYPE: PropId = PropId(0x0FFE);
 pub const ENTRY_ID: PropId = PropId(0x0FFF);
 pub const RTF_COMPRESSED: PropId = PropId(0x1009);
 pub const HTML: PropId = PropId(0x1013);
+pub const BODY_CONTENT_LOCATION: PropId = PropId(0x1014);
+pub const BODY_CONTENT_ID: PropId = PropId(0x1015);
 pub const NATIVE_BODY: PropId = PropId(0x1016);
 pub const INTERNET_MESSAGE_ID: PropId = PropId(0x1035);
 pub const INTERNET_REFERENCES: PropId = PropId(0x1039);
@@ -96,6 +103,7 @@ pub const SMTP_ADDRESS: PropId = PropId(0x39FE);
 pub const SENDER_SMTP_ADDRESS: PropId = PropId(0x5D01);
 pub const SENT_REPRESENTING_SMTP_ADDRESS: PropId = PropId(0x5D02);
 pub const RECEIVED_REPRESENTING_SMTP_ADDRESS: PropId = PropId(0x5D08);
+pub const RECEIVED_BY_SMTP_ADDRESS: PropId = PropId(0x5D07);
 pub const RECIPIENT_FLAGS: PropId = PropId(0x5FFD);
 pub const ATTACHMENT_HIDDEN: PropId = PropId(0x7FFE);
 
@@ -121,6 +129,7 @@ pub mod attach_flags {
 }
 
 pub mod native_body {
+    pub const UNDEFINED: i32 = 0;
     pub const PLAIN: i32 = 1;
     pub const RTF: i32 = 2;
     pub const HTML: i32 = 3;

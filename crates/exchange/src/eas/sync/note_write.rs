@@ -7,10 +7,10 @@
 use super::{
     email::{ItemReply, MailTarget},
     groupware_write::store_status,
-    server_id,
     state::ClientView,
 };
 use crate::{
+    access::{WriteOp, allows_write},
     cache::ExchangeCacheFetch,
     eas::{
         context::EasContext,
@@ -49,7 +49,7 @@ use smallvec::SmallVec;
 use std::{borrow::Cow, sync::Arc};
 use store::roaring::RoaringBitmap;
 use trc::{EventType, LimitEvent, MessageIngestEvent};
-use types::{collection::Collection, keyword::Keyword};
+use types::{collection::Collection, keyword::Keyword, type_state::DataType};
 
 type Outcome<T> = trc::Result<Result<T, SyncStatus>>;
 
@@ -150,13 +150,16 @@ impl<'x> NoteWriter<'x> {
                 } => {
                     let outcome = match class {
                         Some(class) if *class != Class::Notes => Err(SyncStatus::CONVERSION_ERROR),
+                        _ if !allows_write(&ctx.access_token, DataType::Email, WriteOp::Create) => {
+                            Err(SyncStatus::CONVERSION_ERROR)
+                        }
                         _ => writer.add(cache, client_id, data, view).await?,
                     };
                     let reply = match outcome {
                         Ok(document_id) => ItemReply::Add {
                             class: *class,
                             client_id: client_id.to_string(),
-                            server_id: Some(server_id(target.mailbox_id, document_id)),
+                            server_id: Some(ctx.server_id(target.mailbox_id, document_id)),
                             status: SyncStatus::SUCCESS,
                             uid: None,
                         },
@@ -173,10 +176,15 @@ impl<'x> NoteWriter<'x> {
                 ClientCommand::Change {
                     server_id, data, ..
                 } => {
-                    let target = match writer.change(cache, server_id, data, view).await? {
-                        Ok(target) => target,
-                        Err(status) => NoteTarget::Failed(status),
-                    };
+                    let target =
+                        if !allows_write(&ctx.access_token, DataType::Email, WriteOp::Update) {
+                            NoteTarget::Failed(SyncStatus::CONVERSION_ERROR)
+                        } else {
+                            match writer.change(cache, server_id, data, view).await? {
+                                Ok(target) => target,
+                                Err(status) => NoteTarget::Failed(status),
+                            }
+                        };
                     if let Some(entry) = writer.result.targets.get_mut(slot) {
                         *entry = target;
                     }

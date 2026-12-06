@@ -99,7 +99,7 @@ impl RequestHandler for Server {
     ) -> Response<'x> {
         let using = request.using;
         let mut response = Response::new(
-            access_token.state(),
+            access_token.session_state(),
             request.created_ids,
             request.method_calls.len(),
         );
@@ -335,7 +335,7 @@ impl RequestHandler for Server {
                     resolve_account_id(&mut req.account_id, method_name.obj, access_token)?;
                     access_token.assert_is_member(req.account_id)?;
 
-                    self.quota_get(*req, access_token).await?.into()
+                    self.quota_get(*req, access_token, using).await?.into()
                 }
                 GetRequestMethod::Blob(mut req) => {
                     resolve_account_id(&mut req.account_id, method_name.obj, access_token)?;
@@ -452,7 +452,7 @@ impl RequestHandler for Server {
                     resolve_account_id(&mut req.account_id, method_name.obj, access_token)?;
                     access_token.assert_is_member(req.account_id)?;
 
-                    self.quota_query(*req, access_token).await?.into()
+                    self.quota_query(*req, access_token, using).await?.into()
                 }
                 QueryRequestMethod::AddressBook(mut req) => {
                     resolve_account_id(&mut req.account_id, method_name.obj, access_token)?;

@@ -5,6 +5,7 @@
  */
 
 use crate::{
+    access::{WriteOp, allows_write},
     cache::ExchangeCacheFetch,
     mail::{CommitOutcome, MailEdits, fetch_raw_message, keywords_fit},
     mail_copy::stored_email_object,
@@ -99,6 +100,7 @@ pub enum Outgoing {
 }
 
 pub struct SaveCopy {
+    pub account_id: u32,
     pub mailbox_id: u32,
     pub carried: Option<ExchangeObject>,
 }
@@ -359,7 +361,10 @@ impl SubmitTask {
         recipients: Recipients,
     ) -> trc::Result<Result<Submitted, SubmitError>> {
         let claim = match self.options.once {
-            Some(once) => match once.claim(&self.server, self.account_id).await? {
+            Some(once) => match once
+                .claim(&self.server, self.access_token.account_id())
+                .await?
+            {
                 Claim::Acquired(key) => Some(key),
                 Claim::AlreadySent => return Ok(Err(SubmitError::AlreadySent)),
                 Claim::InProgress => return Ok(Err(SubmitError::InProgress)),
@@ -535,6 +540,7 @@ impl SubmitTask {
             AfterQueue::Save { target, copy } => {
                 submitted.sent_copy = Some(
                     self.save_sent(
+                        target.account_id,
                         target.mailbox_id,
                         copy,
                         (target.carried, None),
@@ -571,7 +577,8 @@ impl SubmitTask {
                             .filter_map(|bit| Keyword::try_from_id(bit as usize).ok())
                             .chain(data.keywords_extra.iter().cloned().map(Keyword::Other))
                             .collect();
-                        self.save_sent(to, copy, (carried, alias), keywords).await
+                        self.save_sent(self.account_id, to, copy, (carried, alias), keywords)
+                            .await
                     }
                     Err(err) => Err(err),
                 };
@@ -581,13 +588,32 @@ impl SubmitTask {
                     AfterSend::MoveTo { from, to, alias }
                 };
                 submitted.sent_copy = Some(sent_copy);
-                submitted.after_send = self.edit(document_id, data, after).await;
+                if allows_write(&self.access_token, DataType::Email, WriteOp::Update) {
+                    submitted.after_send = self.retry_edit(document_id, data, after).await;
+                }
             }
         }
         submitted
     }
 
     async fn edit(
+        &self,
+        document_id: u32,
+        data: MessageData,
+        after: AfterSend,
+    ) -> Option<trc::Result<CommitOutcome>> {
+        let permitted = |op| allows_write(&self.access_token, DataType::Email, op);
+        let after = match after {
+            AfterSend::Delete { .. } if !permitted(WriteOp::Destroy) => AfterSend::Keep,
+            after => after,
+        };
+        if !matches!(after, AfterSend::Delete { .. }) && !permitted(WriteOp::Update) {
+            return None;
+        }
+        self.retry_edit(document_id, data, after).await
+    }
+
+    async fn retry_edit(
         &self,
         document_id: u32,
         data: MessageData,
@@ -656,6 +682,7 @@ impl SubmitTask {
 
     async fn save_sent(
         &self,
+        account_id: u32,
         mailbox_id: u32,
         copy: SentCopy,
         (carried, alias): (Option<ExchangeObject>, Option<u32>),
@@ -664,11 +691,11 @@ impl SubmitTask {
         let raw = copy.build();
         let owner = self
             .server
-            .exchange_quota_owner(&self.access_token, self.account_id)
+            .exchange_quota_owner(&self.access_token, account_id)
             .await?;
         let target = self
             .server
-            .exchange_target_token(&self.access_token, self.account_id)
+            .exchange_target_token(&self.access_token, account_id)
             .await?;
         self.server
             .create_email(

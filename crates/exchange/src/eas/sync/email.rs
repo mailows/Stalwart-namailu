@@ -19,8 +19,9 @@ use crate::eas::{
     folder_sync::MAX_STATE_ATTEMPTS,
 };
 use crate::{
+    access::{WriteOp, allows_write},
     cache::ExchangeCacheFetch,
-    folders::ContainerClass,
+    folders::{ContainerClass, shared::FolderOwner},
     mail::{AccountCategories, CategoryOutcome, CommitOutcome, FlagEdit, FlagOutcome, MailEdits},
     store::{
         QuotaOwner,
@@ -54,7 +55,6 @@ use exchange_proto::{
         types::{Class, EasDateTime},
         wbxml::WbxmlLimits,
     },
-    ids::eas::EasServerId,
 };
 use smallvec::SmallVec;
 use std::{borrow::Cow, sync::Arc};
@@ -65,6 +65,7 @@ use types::{
     field::EmailField,
     keyword::{ANSWERED, FLAGGED, FORWARDED},
     special_use::SpecialUse,
+    type_state::DataType,
 };
 
 const FLAG_STATUS_CLEARED: u8 = 0;
@@ -77,6 +78,7 @@ const FORWARDED_BIT: u32 = 1 << FORWARDED;
 
 #[derive(Debug, Clone, Copy)]
 pub struct MailTarget {
+    pub owner: FolderOwner,
     pub mailbox_id: u32,
     pub trash_id: Option<u32>,
     pub deletes_as_moves: bool,
@@ -144,6 +146,7 @@ fn is_valid_flag(flag: &EmailFlag<'_>) -> bool {
 
 pub struct LoadedMail {
     pub document_id: u32,
+    owner: FolderOwner,
     pub thread_id: u32,
     pub received_at: u64,
     pub body: BodyChoice,
@@ -162,7 +165,8 @@ enum Planned {
 
 impl MailTarget {
     fn held_id(&self, server_id: &str) -> Option<u32> {
-        EasServerId::decode(server_id)
+        self.owner
+            .decode_eas_server_id(server_id)
             .filter(|id| id.container == self.mailbox_id)
             .map(|id| id.id)
     }
@@ -228,6 +232,16 @@ pub async fn apply_mail_commands(
         _ => NoteResult::default(),
     };
 
+    let may_update = allows_write(&ctx.access_token, DataType::Email, WriteOp::Update);
+    let delete_op = if target
+        .trash_id
+        .is_some_and(|trash_id| target.deletes_as_moves && trash_id != target.mailbox_id)
+    {
+        WriteOp::Update
+    } else {
+        WriteOp::Destroy
+    };
+    let may_delete = allows_write(&ctx.access_token, DataType::Email, delete_op);
     let mut replies = Vec::with_capacity(commands.len());
     let mut planned = Vec::with_capacity(commands.len());
     let mut exchange: Option<Arc<ExchangeAccountCache>> = None;
@@ -241,6 +255,20 @@ pub async fn apply_mail_commands(
         for (slot, command) in commands.iter().enumerate() {
             match command {
                 ClientCommand::Add { .. } if class == Class::Notes => {}
+                ClientCommand::Change { server_id, .. } if !may_update => {
+                    replies.push(ItemReply::Change {
+                        server_id: server_id.to_string(),
+                        instance_id: None,
+                        status: SyncStatus::CONVERSION_ERROR,
+                    });
+                }
+                ClientCommand::Delete { server_id, .. } if !may_delete => {
+                    replies.push(ItemReply::Delete {
+                        server_id: server_id.to_string(),
+                        instance_id: None,
+                        status: SyncStatus::CONVERSION_ERROR,
+                    });
+                }
                 ClientCommand::Change {
                     server_id, data, ..
                 } if class == Class::Notes => {
@@ -560,7 +588,7 @@ pub async fn apply_mail_commands(
 
 pub async fn load_mail(
     server: &Server,
-    account_id: u32,
+    ctx: &EasContext<'_>,
     cache: &MessageStoreCache,
     document_id: u32,
     options: Option<&SyncOptions>,
@@ -571,7 +599,7 @@ pub async fn load_mail(
     let Some(row) = server
         .store()
         .get_value::<MetadataRow>(ValueKey::immutable(
-            account_id,
+            ctx.account_id,
             Collection::Email,
             document_id,
             EmailField::Metadata,
@@ -624,6 +652,7 @@ pub async fn load_mail(
     };
     Ok(Some(LoadedMail {
         document_id,
+        owner: ctx.owner(),
         thread_id: message.thread_id(),
         received_at: message.received_at(),
         body,
@@ -738,6 +767,7 @@ impl LoadedMail {
             .map(|blob| meta.raw_message(Some(&headers), blob));
         let source = MailSource {
             document_id: self.document_id,
+            owner: self.owner,
             thread_id: self.thread_id,
             received_at: self.received_at,
             meta,

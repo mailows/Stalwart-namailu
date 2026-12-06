@@ -31,6 +31,7 @@ pub mod mime;
 mod mime_types;
 pub mod outgoing;
 pub mod pyzor;
+pub mod qr;
 pub mod received;
 pub mod recipient;
 pub mod replyto;
