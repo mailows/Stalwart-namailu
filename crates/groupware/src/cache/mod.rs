@@ -383,7 +383,7 @@ impl GroupwareCache for Server {
                 preferences: vec![AddressBookPreferences {
                     account_id,
                     // naMailu fork: the registry names ("Kalendář", "Kontakty") carry no
-                    // {account} placeholder — a renamed account would keep the old address
+                    // {account} placeholder (dropped if one appears) — a renamed account would keep the old address
                     // (Thunderbird, 31 Oct 2026). Upstream 1.2.2 made the suffix optional.
                     name: self
                         .core
@@ -391,7 +391,9 @@ impl GroupwareCache for Server {
                         .default_addressbook_display_name
                         .as_ref()
                         .unwrap_or(name)
-                        .replace(DISPLAY_NAME_ACCOUNT, account_name),
+                        .replace(DISPLAY_NAME_ACCOUNT, "")
+                        .trim()
+                        .to_string(),
                     ..Default::default()
                 }],
                 subscribers: vec![account_id],
@@ -434,7 +436,7 @@ impl GroupwareCache for Server {
                 preferences: vec![CalendarPreferences {
                     account_id,
                     // naMailu fork: the registry names ("Kalendář", "Kontakty") carry no
-                    // {account} placeholder — a renamed account would keep the old address
+                    // {account} placeholder (dropped if one appears) — a renamed account would keep the old address
                     // (Thunderbird, 31 Oct 2026). Upstream 1.2.2 made the suffix optional.
                     name: self
                         .core
@@ -442,7 +444,9 @@ impl GroupwareCache for Server {
                         .default_calendar_display_name
                         .as_ref()
                         .unwrap_or(name)
-                        .replace(DISPLAY_NAME_ACCOUNT, account_name),
+                        .replace(DISPLAY_NAME_ACCOUNT, "")
+                        .trim()
+                        .to_string(),
                     flags: CALENDAR_SUBSCRIBED,
                     ..Default::default()
                 }],

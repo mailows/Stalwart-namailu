@@ -335,6 +335,7 @@ impl MessageWrapper {
                                     super::identity_relay::relay_message_id(&response.message)
                             {
                                 super::identity_relay::notify(
+                                    params.server,
                                     params.session_id,
                                     super::identity_relay::RelayAccepted {
                                         relay: relay.to_string(),
@@ -352,7 +353,8 @@ impl MessageWrapper {
                                             }),
                                         relay_message_id,
                                     },
-                                );
+                                )
+                                .await;
                             }
                             for (rcpt, rcpt_idx, status) in accepted_rcpts {
                                 trc::event!(

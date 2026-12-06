@@ -21,7 +21,9 @@
 //! The report goes to `NAMAILU_RELAY_NOTIFY_URL` with a bearer token from
 //! `NAMAILU_RELAY_NOTIFY_TOKEN`; without both nothing is sent.
 
+use common::{KV_NAMAILU_RELAY_ID, NAMAILU_RELAY_ID_TTL, Server};
 use std::time::Duration;
+use store::dispatch::lookup::KeyValue;
 
 pub const RELAY_NOTIFY_URL_ENV: &str = "NAMAILU_RELAY_NOTIFY_URL";
 pub const RELAY_NOTIFY_TOKEN_ENV: &str = "NAMAILU_RELAY_NOTIFY_TOKEN";
@@ -184,8 +186,31 @@ impl RelayAccepted {
     }
 }
 
-/// Reports the pair in the background; never blocks the delivery.
-pub fn notify(span_id: u64, accepted: RelayAccepted) {
+/// Stores the pair for threading and reports it in the background; never fails
+/// the delivery.
+pub async fn notify(server: &Server, span_id: u64, accepted: RelayAccepted) {
+    // Replies quoting `<{relay id}@email.amazonses.com>` join the thread of our
+    // original message (`ThreadFields`, crates/email/src/message/ingest.rs).
+    if let Some(message_id) = &accepted.message_id {
+        let original = message_id.trim_start_matches('<').trim_end_matches('>');
+        if let Err(err) = server
+            .in_memory_store()
+            .key_set(
+                KeyValue::with_prefix(
+                    KV_NAMAILU_RELAY_ID,
+                    accepted.relay_message_id.to_ascii_lowercase(),
+                    original.as_bytes().to_vec(),
+                )
+                .expires(NAMAILU_RELAY_ID_TTL),
+            )
+            .await
+        {
+            trc::error!(
+                err.span_id(span_id)
+                    .details("naMailu relay: failed to store the relay message id")
+            );
+        }
+    }
     trc::event!(
         Delivery(trc::DeliveryEvent::Delivered),
         SpanId = span_id,
@@ -281,5 +306,17 @@ DKIM-Signature: d=namailu.cz; body line\r\n"
         assert_eq!(relay_message_id("2.0.0 Ok: queued as <x y>"), None);
         assert_eq!(sender_domain("a@namailu.cz"), "namailu.cz");
         assert_eq!(sender_domain(""), "");
+        let id = "010001a2489ad474-08a01d02-cccf-46f3-9bec-112002a200ca-000000";
+        assert_eq!(
+            common::namailu_relay_id_local(&format!("<{id}@email.amazonses.com>")),
+            Some(id)
+        );
+        assert_eq!(
+            common::namailu_relay_id_local(&format!("{id}@eu-west-1.AmazonSES.com")),
+            Some(id)
+        );
+        assert_eq!(common::namailu_relay_id_local(&format!("<{id}@namailu.cz>")), None);
+        assert_eq!(common::namailu_relay_id_local("<short@email.amazonses.com>"), None);
+        assert_eq!(common::namailu_relay_id_local(&format!("<{id}@notamazonses.com>")), None);
     }
 }

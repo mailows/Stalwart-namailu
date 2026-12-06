@@ -214,7 +214,11 @@ A relay route (`x:MtaRoute` Relay) whose name starts with `ses-` is therefore an
   10 s) as JSON `{relay, queueId, from, to[], messageId, relayMessageId}` to
   `NAMAILU_RELAY_NOTIFY_URL` with `Authorization: Bearer $NAMAILU_RELAY_NOTIFY_TOKEN`.
   Without both variables nothing is sent. The control plane stores the pair so
-  replies and bounces quoting the SES id find the original message.
+  bounces quoting the SES id find the original message;
+- the pair is also kept in the in-memory store (`KV_NAMAILU_RELAY_ID`, 400 days).
+  On ingest, `In-Reply-To`/`References` ids at `*.amazonses.com` (up to 8) are
+  looked up and our original id is added to the thread keys, so a Gmail reply joins
+  the sender's thread (webmail, IMAP and JMAP alike) and later replies follow it.
 
 ## Build
 

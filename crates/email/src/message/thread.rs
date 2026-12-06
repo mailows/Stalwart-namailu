@@ -13,12 +13,18 @@ use mail_parser::{HeaderForm, HeaderName, HeaderValue, Message, thread_name};
 use std::borrow::Cow;
 use store::xxhash_rust::xxh3::xxh3_128;
 
+/// naMailu fork (#16): at most this many relay ids are looked up per message.
+const MAX_RELAY_IDS: usize = 8;
+
 #[derive(Debug, Default)]
 pub struct ThreadFields<'m> {
     pub subject: &'m str,
     pub message_id: Option<String>,
     pub message_ids: Vec<u128>,
     pub sent_at: Option<i64>,
+    /// naMailu fork (#16): ids minted by an identity relay (Amazon SES) that the
+    /// message refers to; ingest maps them back to our original Message-ID.
+    pub relay_ids: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -46,6 +52,11 @@ impl<'m> ThreadFields<'m> {
                     value.visit_text(|id| {
                         if !id.is_empty() {
                             fields.message_ids.push(xxh3_128(id.as_bytes()));
+                            if let Some(local) = common::namailu_relay_id_local(id)
+                                && fields.relay_ids.len() < MAX_RELAY_IDS
+                            {
+                                fields.relay_ids.push(local.to_ascii_lowercase());
+                            }
                         }
                     });
                 }
@@ -119,3 +130,35 @@ fn subject_thread_name<'x>(value: HeaderValue<'x>) -> &'x str {
 #[rustfmt::skip]
 #[path = "../../../../../stalwart-tests/unit/email/src/message/thread/tests.rs"]
 mod tests;
+
+/// naMailu fork (#16): maps relay-minted ids (stored by the SMTP identity relay on
+/// delivery) back to our original Message-ID and adds them to the thread keys.
+pub async fn namailu_resolve_relay_ids(server: &common::Server, fields: &mut ThreadFields<'_>) {
+    if fields.relay_ids.is_empty() {
+        return;
+    }
+    let mut added = false;
+    for local in std::mem::take(&mut fields.relay_ids) {
+        match server
+            .in_memory_store()
+            .key_get::<String>(store::dispatch::lookup::KeyValue::<()>::build_key(
+                common::KV_NAMAILU_RELAY_ID,
+                local.as_bytes(),
+            ))
+            .await
+        {
+            Ok(Some(original)) if !original.is_empty() => {
+                fields.message_ids.push(xxh3_128(original.as_bytes()));
+                added = true;
+            }
+            Ok(_) => {}
+            Err(err) => {
+                trc::error!(err.details("naMailu relay: failed to resolve a relay message id"));
+            }
+        }
+    }
+    if added {
+        fields.message_ids.sort_unstable();
+        fields.message_ids.dedup();
+    }
+}

@@ -180,6 +180,24 @@ pub const KV_LOCK_EXCHANGE_SESSION: u8 = 24;
 pub const KV_EXCHANGE_SUBMIT: u8 = 25;
 #[cfg(feature = "exchange")]
 pub const KV_LOCK_EXCHANGE_SUBMIT: u8 = 26;
+/// naMailu fork (#16): relay message id (local part) -> our original Message-ID.
+pub const KV_NAMAILU_RELAY_ID: u8 = 200;
+/// naMailu fork (#16): replies may come months later.
+pub const NAMAILU_RELAY_ID_TTL: u64 = 400 * 86400;
+
+/// naMailu fork (#16): the local part of a Message-ID minted by an identity relay
+/// (Amazon SES: `<{id}@email.amazonses.com>`, regional `@{region}.amazonses.com`).
+pub fn namailu_relay_id_local(id: &str) -> Option<&str> {
+    let id = id.trim().trim_start_matches('<').trim_end_matches('>');
+    let (local, domain) = id.rsplit_once('@')?;
+    let domain = domain.trim_end_matches('.');
+    ((domain.eq_ignore_ascii_case("amazonses.com")
+        || domain
+            .get(domain.len().saturating_sub(14)..)
+            .is_some_and(|tail| tail.eq_ignore_ascii_case(".amazonses.com")))
+        && (16..=200).contains(&local.len()))
+    .then_some(local)
+}
 
 #[derive(Clone)]
 pub struct Server {

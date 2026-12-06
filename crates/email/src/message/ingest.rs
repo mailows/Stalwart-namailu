@@ -562,7 +562,10 @@ impl EmailIngest for Server {
         })?;
 
         // Obtain message references and thread name
-        let fields = ThreadFields::scan(message);
+        let mut fields = ThreadFields::scan(message);
+        // naMailu fork (#16): a reply to a message sent through Amazon SES quotes the
+        // SES Message-ID; add our original id so it joins the sender's thread.
+        crate::message::thread::namailu_resolve_relay_ids(self, &mut fields).await;
         let mut thread_result = self
             .find_thread_id(account_id, fields.subject, &fields.message_ids)
             .await?;
