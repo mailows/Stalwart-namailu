@@ -117,3 +117,91 @@ impl SpamFilterAnalyzeReplyTo for Server {
         }
     }
 }
+
+// fork: Reply-To na freemail u ověřeného odesílatele (naMailu.cz, 31. 12. 2026)
+//
+// Inzertní a tržní servery (Bazoš: From noreply@bazos.cz, Reply-To kupující na
+// Gmailu) posílají odpověď na inzerát s Reply-To na jinou, často freemailovou
+// adresu. SPOOF_REPLYTO (+6) a FREEMAIL_REPLY_TO_NEQ_FROM_DOM (+3) samy přehlasují
+// projitý DMARC, DKIM i výbornou reputaci (16. 12. 2026: skóre 9,1 → Junk).
+//
+// Když je odesílatelská doména ověřená (DMARC_POLICY_ALLOW + DKIM_ALLOW) a IP
+// má reputaci SenderScore 8 nebo 9, Reply-To jinam už nic nepodvrhuje: pravidla
+// se nahradí informativním tagem bez skóre. Platí obecně, bez výjimek pro
+// jednotlivé servery. Phishing z ukradeného účtu u velkého poskytovatele dál
+// chytají obsahová pravidla, URL a klasifikátor.
+
+/// Tagy, které u ověřeného odesílatele s dobrou reputací přestanou platit.
+pub const REPLYTO_TAGY_DUVERYHODNY: [&str; 2] = ["SPOOF_REPLYTO", "FREEMAIL_REPLY_TO_NEQ_FROM_DOM"];
+/// Informativní tag (bez skóre), který je nahradí — ať je ve výsledku vidět proč.
+pub const REPLYTO_TAG_DUVERYHODNY: &str = "REPLYTO_TRUSTED_SENDER";
+
+/// Upraví tagy na místě; vrací `true`, když něco odebral.
+pub fn uprav_replyto_duveryhodny(
+    tags: &mut store::ahash::AHashSet<compact_str::CompactString>,
+) -> bool {
+    let has = |tags: &store::ahash::AHashSet<compact_str::CompactString>, t: &str| tags.contains(t);
+    if !(has(tags, "DMARC_POLICY_ALLOW")
+        && has(tags, "DKIM_ALLOW")
+        && (has(tags, "RBL_SENDERSCORE_REPUT_8") || has(tags, "RBL_SENDERSCORE_REPUT_9")))
+    {
+        return false;
+    }
+    let mut odebrano = false;
+    for tag in REPLYTO_TAGY_DUVERYHODNY {
+        odebrano |= tags.remove(tag);
+    }
+    if odebrano {
+        tags.insert(compact_str::CompactString::const_new(REPLYTO_TAG_DUVERYHODNY));
+    }
+    odebrano
+}
+
+#[cfg(test)]
+mod replyto_duveryhodny_tests {
+    use super::*;
+    use store::ahash::AHashSet;
+    use compact_str::CompactString;
+
+    fn set(t: &[&str]) -> AHashSet<CompactString> {
+        t.iter().map(|s| CompactString::from(*s)).collect()
+    }
+
+    #[test]
+    fn bazos_odpoved_na_inzerat() {
+        let mut t = set(&["RBL_SENDERSCORE_REPUT_9", "DMARC_POLICY_ALLOW", "DKIM_ALLOW", "SPF_ALLOW",
+            "FREEMAIL_REPLY_TO", "MISSING_MIME_VERSION", "FREEMAIL_REPLY_TO_NEQ_FROM_DOM", "SPOOF_REPLYTO"]);
+        assert!(uprav_replyto_duveryhodny(&mut t));
+        assert!(!t.contains("SPOOF_REPLYTO") && !t.contains("FREEMAIL_REPLY_TO_NEQ_FROM_DOM"));
+        assert!(t.contains(REPLYTO_TAG_DUVERYHODNY) && t.contains("MISSING_MIME_VERSION"));
+    }
+
+    #[test]
+    fn reputace_8_staci() {
+        let mut t = set(&["RBL_SENDERSCORE_REPUT_8", "DMARC_POLICY_ALLOW", "DKIM_ALLOW", "SPOOF_REPLYTO"]);
+        assert!(uprav_replyto_duveryhodny(&mut t));
+    }
+
+    #[test]
+    fn bez_dmarc_nebo_dkim_nebo_reputace_beze_zmeny() {
+        for chybi in ["DMARC_POLICY_ALLOW", "DKIM_ALLOW", "RBL_SENDERSCORE_REPUT_9"] {
+            let mut t = set(&["RBL_SENDERSCORE_REPUT_9", "DMARC_POLICY_ALLOW", "DKIM_ALLOW", "SPOOF_REPLYTO"]);
+            t.remove(chybi);
+            assert!(!uprav_replyto_duveryhodny(&mut t), "{chybi}");
+            assert!(t.contains("SPOOF_REPLYTO"));
+        }
+    }
+
+    #[test]
+    fn slaba_reputace_beze_zmeny() {
+        let mut t = set(&["RBL_SENDERSCORE_REPUT_7", "DMARC_POLICY_ALLOW", "DKIM_ALLOW", "SPOOF_REPLYTO"]);
+        assert!(!uprav_replyto_duveryhodny(&mut t));
+    }
+
+    #[test]
+    fn bez_replyto_tagu_nic_nepridava() {
+        let mut t = set(&["RBL_SENDERSCORE_REPUT_9", "DMARC_POLICY_ALLOW", "DKIM_ALLOW"]);
+        assert!(!uprav_replyto_duveryhodny(&mut t));
+        assert!(!t.contains(REPLYTO_TAG_DUVERYHODNY));
+    }
+}

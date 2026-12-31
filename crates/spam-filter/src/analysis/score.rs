@@ -242,6 +242,10 @@ impl SpamFilterAnalyzeScore for Server {
         self.spam_filter_analyze_rule_set(ctx, RuleStage::BeforeAi, None)
             .await;
 
+        // fork: Reply-To na freemail u ověřeného odesílatele s dobrou reputací
+        // nepočítat (viz replyto.rs, uprav_replyto_duveryhodny)
+        crate::analysis::replyto::uprav_replyto_duveryhodny(&mut ctx.result.tags);
+
         // Provisional score
         let scores = &self.core.spam.lists.scores;
         let mut acc = ScoreAccumulator::new(&ctx.result, scores);
