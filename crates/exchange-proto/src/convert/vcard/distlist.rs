@@ -1,14 +1,14 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
- * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
+ * SPDX-License-Identifier: AGPL-3.0-only
  */
 
 use std::{borrow::Cow, iter};
 
 use bytes::Bytes;
 use calcard::vcard::{VCard, VCardEntry, VCardKind, VCardProperty, VCardValue};
-use smallvec::smallvec;
+use smallvec::SmallVec;
 
 use super::{
     props::{DISPLAY_NAME, LID_FILE_UNDER, LID_FILE_UNDER_ID, NORMALIZED_SUBJECT, address_lid},
@@ -348,7 +348,7 @@ fn entry(name: VCardProperty, value: VCardValue) -> VCardEntry {
         group: None,
         name,
         params: Vec::new(),
-        values: smallvec![value],
+        values: SmallVec::from([value]),
     }
 }
 

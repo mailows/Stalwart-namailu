@@ -1,7 +1,7 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
- * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
+ * SPDX-License-Identifier: AGPL-3.0-only
  */
 
 use std::borrow::Cow;
@@ -182,7 +182,6 @@ eas_struct!(FindMailProperties<'a> {
     importance: u8 = email::IMPORTANCE,
     read: bool = email::READ,
     is_draft: bool = email2::IS_DRAFT,
-    preview: Cow<'a, str> = find::PREVIEW,
     has_attachments: bool = find::HAS_ATTACHMENTS,
     from: Cow<'a, str> = email::FROM,
 });

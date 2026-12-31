@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
  * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
  */
@@ -25,6 +25,10 @@ impl<P: Property> JsonPointer<P> {
         depth
             .can_nest()
             .then(|| Self::parse_tokens(value, depth.inner()))
+    }
+
+    pub fn unescape(token: &str) -> Option<String> {
+        Token::unescape(token)
     }
 
     fn parse_tokens(value: &str, depth: PointerDepth) -> Self {
@@ -112,9 +116,9 @@ impl<'x> Token<'x> {
         (token, text.get(end + 1..))
     }
 
-    fn unescape(self) -> Option<String> {
-        let (head, mut rest) = self.text.split_once('~')?;
-        let mut text = String::with_capacity(self.text.len());
+    fn unescape(token: &str) -> Option<String> {
+        let (head, mut rest) = token.split_once('~')?;
+        let mut text = String::with_capacity(token.len());
         text.push_str(head);
         loop {
             match rest.split_at_checked(1) {
@@ -171,7 +175,7 @@ impl<P: Property> JsonPointerItem<P> {
         if !token.escaped {
             JsonPointerItem::Key(Key::Owned(token.text.to_string()))
         } else {
-            match token.unescape() {
+            match Token::unescape(token.text) {
                 Some(text) => JsonPointerItem::Key(Key::Owned(text)),
                 None => JsonPointerItem::Invalid(token.text.to_string()),
             }
@@ -202,8 +206,13 @@ impl<P: Property> JsonPointerItem<P> {
                 None => Key::Owned(text.to_string()),
             })
         } else {
-            match token.unescape() {
+            match Token::unescape(token.text) {
                 Some(text) => {
+                    let depth = if text.starts_with('/') {
+                        PointerDepth::innermost()
+                    } else {
+                        depth
+                    };
                     JsonPointerItem::Key(match P::try_parse_nested(parent, &text, depth) {
                         Some(prop) => Key::Property(prop),
                         None => Key::Owned(text),

@@ -1,25 +1,28 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
- * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
+ * SPDX-License-Identifier: AGPL-3.0-only
  */
 
 use calcard::icalendar::ICalendar;
-use exchange_proto::convert::ical::clear_event_draft;
-use groupware::calendar::{
-    ArchivedCalendarEvent,
-    privacy::{EventViewer, ICalendarPrivacy},
-    write::{
-        EventWrite, EventWriteError, EventWriteResult, EventWriter, ItipMode, StoredEvent,
-        UidChange,
+use exchange_proto::convert::ical::{clear_event_draft, is_event_marked_sent};
+use groupware::{
+    calendar::{
+        ArchivedCalendarEvent,
+        event::writer::{
+            AttendeeLimit, EventWrite, EventWriteError, EventWriteResult, EventWriter, ItipMode,
+            StoredEvent, UidChange, UpdateOptions,
+        },
+        privacy::{EventViewer, ICalendarPrivacy},
     },
+    scheduling::ItipMessage,
 };
-use store::write::{Archive, serialize::rkyv_deserialize};
-use trc::AddContext;
+use store::write::Archive;
 
 pub struct EventEdit<'x> {
     writer: &'x EventWriter<'x>,
     stored: StoredEvent,
+    attendee_limit: AttendeeLimit,
 }
 
 impl<'x> EventEdit<'x> {
@@ -31,7 +34,16 @@ impl<'x> EventEdit<'x> {
         let stored = writer
             .prepare_update(calendar_id, document_id, &ICalendar::default())
             .await?;
-        Ok(EventEdit { writer, stored })
+        Ok(EventEdit {
+            writer,
+            stored,
+            attendee_limit: AttendeeLimit::Organized,
+        })
+    }
+
+    pub fn with_attendee_limit(mut self, attendee_limit: AttendeeLimit) -> Self {
+        self.attendee_limit = attendee_limit;
+        self
     }
 
     pub fn event(&self) -> trc::Result<Archive<&ArchivedCalendarEvent>> {
@@ -39,10 +51,11 @@ impl<'x> EventEdit<'x> {
     }
 
     pub fn to_ical(&self) -> trc::Result<ICalendar> {
-        self.stored
-            .content()
-            .and_then(|content| rkyv_deserialize::<_, ICalendar>(&content.inner.data.event))
-            .caused_by(trc::location!())
+        self.writer.edit_base(&self.stored)
+    }
+
+    pub fn is_draft(&self) -> trc::Result<bool> {
+        self.stored.is_draft()
     }
 
     pub async fn commit(self, ical: ICalendar, itip: ItipMode) -> EventWriteResult<EventWrite> {
@@ -50,20 +63,58 @@ impl<'x> EventEdit<'x> {
     }
 
     pub async fn commit_with(
-        self,
+        mut self,
         mut ical: ICalendar,
-        itip: ItipMode,
+        mut itip: ItipMode,
         uid_change: UidChange,
     ) -> EventWriteResult<EventWrite> {
+        if self.is_draft()? && (itip.sends() || is_event_marked_sent(&ical)) {
+            self.stored.release_draft();
+            if itip.sends() {
+                itip = ItipMode::Send;
+            }
+        }
         if itip.sends() {
             clear_event_draft(&mut ical);
         }
-        let viewer = EventViewer::of(self.writer.access_token, self.writer.account_id);
+        let viewer = EventViewer::of(self.writer.ctx.access_token, self.writer.ctx.account_id);
         if !ical.privacy().may_be_set_by(viewer) {
             return Err(EventWriteError::Forbidden);
         }
         self.writer
-            .update_with(self.stored, ical, None, itip, uid_change)
+            .update_with(
+                self.stored,
+                ical,
+                UpdateOptions {
+                    uid_change,
+                    attendee_limit: self.attendee_limit,
+                    dispatch: itip.into(),
+                    ..Default::default()
+                },
+            )
+            .await
+    }
+
+    pub async fn commit_counter(
+        self,
+        mut ical: ICalendar,
+        counter: ItipMessage<ICalendar>,
+    ) -> EventWriteResult<EventWrite> {
+        clear_event_draft(&mut ical);
+        let viewer = EventViewer::of(self.writer.ctx.access_token, self.writer.ctx.account_id);
+        if !ical.privacy().may_be_set_by(viewer) {
+            return Err(EventWriteError::Forbidden);
+        }
+        self.writer
+            .update_with(
+                self.stored,
+                ical,
+                UpdateOptions {
+                    attendee_limit: self.attendee_limit,
+                    dispatch: counter.into(),
+                    ..Default::default()
+                },
+            )
             .await
     }
 }

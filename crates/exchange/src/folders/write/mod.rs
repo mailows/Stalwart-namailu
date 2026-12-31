@@ -1,7 +1,7 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
- * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
+ * SPDX-License-Identifier: AGPL-3.0-only
  */
 
 mod acl;
@@ -297,6 +297,19 @@ pub trait FolderWrites: Sync + Send {
         &self,
         access_token: &AccessToken,
         account_id: u32,
+    ) -> impl Future<Output = trc::Result<Result<FolderRef, FolderWriteError>>> + Send;
+
+    fn folder_archive(
+        &self,
+        access_token: &AccessToken,
+        account_id: u32,
+    ) -> impl Future<Output = trc::Result<Result<FolderRef, FolderWriteError>>> + Send;
+
+    fn folder_on_write(
+        &self,
+        access_token: &AccessToken,
+        account_id: u32,
+        folder: SpecialFolder,
     ) -> impl Future<Output = trc::Result<Result<FolderRef, FolderWriteError>>> + Send;
 
     fn folder_sync_issues(
@@ -698,7 +711,58 @@ impl FolderWrites for Server {
         access_token: &AccessToken,
         account_id: u32,
     ) -> trc::Result<Result<FolderRef, FolderWriteError>> {
-        mailbox::notes(self, access_token, account_id).await
+        mailbox::role_mailbox(
+            self,
+            access_token,
+            account_id,
+            SpecialFolder::Notes,
+            SpecialUse::Memos,
+        )
+        .await
+    }
+
+    async fn folder_archive(
+        &self,
+        access_token: &AccessToken,
+        account_id: u32,
+    ) -> trc::Result<Result<FolderRef, FolderWriteError>> {
+        mailbox::role_mailbox(
+            self,
+            access_token,
+            account_id,
+            SpecialFolder::Archive,
+            SpecialUse::Archive,
+        )
+        .await
+    }
+
+    async fn folder_on_write(
+        &self,
+        access_token: &AccessToken,
+        account_id: u32,
+        folder: SpecialFolder,
+    ) -> trc::Result<Result<FolderRef, FolderWriteError>> {
+        match folder {
+            SpecialFolder::Notes => self.folder_notes(access_token, account_id).await,
+            SpecialFolder::Scheduled => {
+                mailbox::role_mailbox(
+                    self,
+                    access_token,
+                    account_id,
+                    folder,
+                    SpecialUse::Scheduled,
+                )
+                .await
+            }
+            SpecialFolder::ConversationHistory => {
+                Ok(
+                    mailbox::special_mailbox(self, access_token, account_id, None, folder)
+                        .await?
+                        .map(|written| written.folder),
+                )
+            }
+            _ => Ok(Err(FolderWriteError::Unsupported)),
+        }
     }
 
     async fn folder_sync_issues(

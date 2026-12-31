@@ -1,11 +1,11 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
- * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
+ * SPDX-License-Identifier: AGPL-3.0-only
  */
 
 use crate::{
-    common::FileTime,
+    common::{FileTime, time::UtcSeconds},
     convert::{
         blob::{TaskAnchor, TaskRecur, TaskRecurError},
         context::ConvertOptions,
@@ -19,7 +19,8 @@ use crate::{
     ews::{
         calendar::rule::{RuleError, SeriesRule, rule_of},
         item_edit::{
-            CommonField, cleared_value, common_field, extended_value, with_appended_categories,
+            CommonField, cleared_value, common_field, extended_value, utc_in,
+            with_appended_categories,
         },
         schema::{TaskStatus, UnindexedField},
         types::{
@@ -33,17 +34,22 @@ use crate::{
     },
     mapi::prop::{OwnedPropValue, PropKey, PropKeyRef, PropType},
 };
-use calcard::icalendar::{ICalendar, ICalendarComponent, ICalendarComponentType};
+use calcard::{
+    common::timezone::Tz,
+    icalendar::{ICalendar, ICalendarComponent, ICalendarComponentType},
+};
+use jiff::{Timestamp, civil::Time, tz::TimeZone};
 
 const MAX_PERCENT: f64 = 100.0;
 
-const CREATE_FIELDS: [UnindexedField; 13] = [
+const CREATE_FIELDS: [UnindexedField; 14] = [
     UnindexedField::ItemSubject,
     UnindexedField::ItemBody,
     UnindexedField::ItemSensitivity,
     UnindexedField::ItemImportance,
     UnindexedField::ItemCategories,
     UnindexedField::ItemReminderIsSet,
+    UnindexedField::ItemReminderDueBy,
     UnindexedField::ItemReminderNextTime,
     UnindexedField::TaskStartDate,
     UnindexedField::TaskDueDate,
@@ -67,10 +73,12 @@ pub enum TaskEditError {
     Conversion,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct TaskEdit {
     props: PropBag,
     appended_categories: Vec<Box<str>>,
+    request_zone: Tz,
+    zone: Tz,
 }
 
 enum Source<'v, 'x> {
@@ -79,7 +87,20 @@ enum Source<'v, 'x> {
 }
 
 impl TaskEdit {
-    pub fn from_item(item: &TaskItem<'_>) -> Result<Self, TaskEditError> {
+    pub fn new(request_zone: Tz, zone: Tz) -> Self {
+        TaskEdit {
+            props: PropBag::default(),
+            appended_categories: Vec::new(),
+            request_zone,
+            zone,
+        }
+    }
+
+    pub fn from_item(
+        item: &TaskItem<'_>,
+        request_zone: Tz,
+        zone: Tz,
+    ) -> Result<Self, TaskEditError> {
         let task = &item.task;
         if task.assigned_time.is_some()
             || task.change_count.is_some()
@@ -93,7 +114,7 @@ impl TaskEdit {
         {
             return Err(TaskEditError::InvalidPropertySet);
         }
-        let mut edit = TaskEdit::default();
+        let mut edit = TaskEdit::new(request_zone, zone);
         let source = Source::Set(item);
         for field in CREATE_FIELDS {
             edit.field(field, &source)?;
@@ -187,7 +208,8 @@ impl TaskEdit {
                     .ok_or(TaskEditError::Conversion)?;
             }
         }
-        patch_task_from_message(ical, &props, opts).map_err(|_| TaskEditError::Conversion)?;
+        patch_task_from_message(ical, &props, opts, self.zone)
+            .map_err(|_| TaskEditError::Conversion)?;
         Ok(())
     }
 
@@ -211,19 +233,31 @@ impl TaskEdit {
                 Some(Some(set)) => (REMINDER_SET.prop(), OwnedPropValue::Bool(set)),
                 None => (REMINDER_SET.prop(), OwnedPropValue::Bool(false)),
             },
-            UnindexedField::ItemReminderNextTime => {
-                match item.map(|item| item.item.reminder_next_time.as_ref()) {
-                    Some(None) => return Ok(false),
-                    Some(Some(date)) => (
-                        REMINDER_TIME.prop(),
-                        OwnedPropValue::Time(
-                            date.to_utc()
-                                .map(|seconds| FileTime::from_utc(seconds, 0))
-                                .ok_or(TaskEditError::InvalidPropertySet)?,
-                        ),
+            UnindexedField::ItemReminderDueBy | UnindexedField::ItemReminderNextTime => {
+                let is_due_by = field == UnindexedField::ItemReminderDueBy;
+                let Some(item) = item else {
+                    return if is_due_by {
+                        Ok(true)
+                    } else {
+                        Err(TaskEditError::InvalidPropertySet)
+                    };
+                };
+                let date = if is_due_by {
+                    &item.item.reminder_due_by
+                } else {
+                    &item.item.reminder_next_time
+                };
+                let Some(date) = date else {
+                    return Ok(false);
+                };
+                (
+                    REMINDER_TIME.prop(),
+                    OwnedPropValue::Time(
+                        utc_in(date, self.request_zone)
+                            .map(|seconds| FileTime::from_utc(seconds, 0))
+                            .ok_or(TaskEditError::InvalidPropertySet)?,
                     ),
-                    None => return Err(TaskEditError::InvalidPropertySet),
-                }
+                )
             }
             UnindexedField::TaskStatus => {
                 let level = match item.map(|item| item.task.status) {
@@ -247,12 +281,12 @@ impl TaskEdit {
             }
             UnindexedField::TaskStartDate => match item.map(|item| item.task.start_date.as_ref()) {
                 Some(None) => return Ok(false),
-                Some(Some(date)) => (keys::START_DATE, day_value(date)),
+                Some(Some(date)) => (keys::START_DATE, day_value(date, self.zone)),
                 None => (keys::START_DATE, OwnedPropValue::Null),
             },
             UnindexedField::TaskDueDate => match item.map(|item| item.task.due_date.as_ref()) {
                 Some(None) => return Ok(false),
-                Some(Some(date)) => (keys::DUE_DATE, day_value(date)),
+                Some(Some(date)) => (keys::DUE_DATE, day_value(date, self.zone)),
                 None => (keys::DUE_DATE, OwnedPropValue::Null),
             },
             UnindexedField::TaskCompleteDate => {
@@ -261,7 +295,7 @@ impl TaskEdit {
                     Some(Some(date)) => (
                         keys::DATE_COMPLETED,
                         OwnedPropValue::Time(
-                            date.to_utc()
+                            utc_in(date, self.request_zone)
                                 .map(|seconds| FileTime::from_utc(seconds, 0))
                                 .ok_or(TaskEditError::InvalidPropertySet)?,
                         ),
@@ -319,7 +353,11 @@ impl TaskEdit {
 }
 
 fn is_unstored(field: UnindexedField) -> bool {
-    (field.is_unstored_groupware_field() && field != UnindexedField::ItemReminderIsSet)
+    (field.is_unstored_groupware_field()
+        && !matches!(
+            field,
+            UnindexedField::ItemReminderIsSet | UnindexedField::ItemReminderDueBy
+        ))
         || matches!(
             field,
             UnindexedField::TaskActualWork
@@ -377,8 +415,24 @@ fn recurrence_value(recurrence: &Recurrence) -> Result<OwnedPropValue, TaskEditE
     Ok(OwnedPropValue::Binary(blob.into()))
 }
 
-fn day_value(date: &DateTime) -> OwnedPropValue {
-    OwnedPropValue::Time(FileTime::from_utc(date.local_day_start(), 0))
+fn day_value(date: &DateTime, zone: Tz) -> OwnedPropValue {
+    let day = date
+        .to_utc()
+        .and_then(|seconds| zone_day_start(seconds, zone))
+        .unwrap_or_else(|| date.local_day_start());
+    OwnedPropValue::Time(FileTime::from_utc(day, 0))
+}
+
+fn zone_day_start(seconds: UtcSeconds, zone: Tz) -> Option<UtcSeconds> {
+    let day = zone
+        .from_timestamp(Timestamp::from_second(seconds.0).ok()?)
+        .naive_local()
+        .date();
+    let start = day.to_datetime(Time::midnight());
+    zone.from_local(start)
+        .filter(|midnight| midnight.timestamp() == seconds.0)
+        .and_then(|_| day.to_zoned_datetime(TimeZone::UTC).ok())
+        .map(|midnight| UtcSeconds(midnight.timestamp().as_second()))
 }
 
 fn task_of<'v, 'x>(value: &'v Item<'x>) -> Result<&'v TaskItem<'x>, TaskEditError> {

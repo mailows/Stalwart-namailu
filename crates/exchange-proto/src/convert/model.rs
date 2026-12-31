@@ -1,7 +1,7 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
- * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
+ * SPDX-License-Identifier: AGPL-3.0-only
  */
 
 use std::borrow::Cow;
@@ -77,6 +77,10 @@ impl PropBag {
         let start = self.props.partition_point(|(k, _)| k.as_ref() < key);
         let end = self.props.partition_point(|(k, _)| k.as_ref() <= key);
         self.props.drain(start..end);
+    }
+
+    pub fn retain(&mut self, mut keep: impl FnMut(PropKeyRef<'_>) -> bool) {
+        self.props.retain(|(key, _)| keep(key.as_ref()));
     }
 
     pub fn iter(&self) -> impl Iterator<Item = (&PropKey, &OwnedPropValue)> {

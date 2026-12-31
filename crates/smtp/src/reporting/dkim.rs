@@ -1,12 +1,15 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
  * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
  */
 
 use crate::{
     core::Session,
-    reporting::{ReportAddress, send::MtaReportSend},
+    reporting::{
+        ReportAddress,
+        send::{MtaReportSend, ReportType},
+    },
 };
 use common::{expr::Bump, network::SessionStream};
 use compact_str::CompactString;
@@ -124,7 +127,7 @@ impl<T: SessionStream> Session<T> {
                 [rcpt].into_iter(),
                 report,
                 &config.sign,
-                true,
+                ReportType::Failure,
                 self.data.session_id,
             )
             .await;

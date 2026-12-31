@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
  * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
  */
@@ -29,6 +29,7 @@ pub mod principals;
 pub mod refresh;
 pub mod reload;
 pub mod swap;
+pub mod video;
 
 impl MailboxCache {
     pub fn parent_id(&self) -> Option<u32> {

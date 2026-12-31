@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
  * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
  */
@@ -92,12 +92,8 @@ pub enum SetErrorType {
     ForbiddenFrom,
     #[serde(rename = "invalidEmail")]
     InvalidEmail,
-    #[serde(rename = "tooManyRecipients")]
-    TooManyRecipients,
     #[serde(rename = "noRecipients")]
     NoRecipients,
-    #[serde(rename = "invalidRecipients")]
-    InvalidRecipients,
     #[serde(rename = "forbiddenMailFrom")]
     ForbiddenMailFrom,
     #[serde(rename = "forbiddenToSend")]
@@ -129,47 +125,25 @@ pub enum SetErrorType {
     PrimaryKeyViolation,
     #[serde(rename = "validationFailed")]
     ValidationFailed,
-}
-
-impl SetErrorType {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            SetErrorType::Forbidden => "forbidden",
-            SetErrorType::OverQuota => "overQuota",
-            SetErrorType::TooLarge => "tooLarge",
-            SetErrorType::RateLimit => "rateLimit",
-            SetErrorType::NotFound => "notFound",
-            SetErrorType::InvalidPatch => "invalidPatch",
-            SetErrorType::WillDestroy => "willDestroy",
-            SetErrorType::InvalidProperties => "invalidProperties",
-            SetErrorType::Singleton => "singleton",
-            SetErrorType::BlobNotFound => "blobNotFound",
-            SetErrorType::MailboxHasChild => "mailboxHasChild",
-            SetErrorType::MailboxHasEmail => "mailboxHasEmail",
-            SetErrorType::TooManyKeywords => "tooManyKeywords",
-            SetErrorType::TooManyMailboxes => "tooManyMailboxes",
-            SetErrorType::ForbiddenFrom => "forbiddenFrom",
-            SetErrorType::InvalidEmail => "invalidEmail",
-            SetErrorType::TooManyRecipients => "tooManyRecipients",
-            SetErrorType::NoRecipients => "noRecipients",
-            SetErrorType::InvalidRecipients => "invalidRecipients",
-            SetErrorType::ForbiddenMailFrom => "forbiddenMailFrom",
-            SetErrorType::ForbiddenToSend => "forbiddenToSend",
-            SetErrorType::CannotUnsend => "cannotUnsend",
-            SetErrorType::AlreadyExists => "alreadyExists",
-            SetErrorType::InvalidSieve => "invalidSieve",
-            SetErrorType::SieveIsActive => "sieveIsActive",
-            SetErrorType::AddressBookHasContents => "addressBookHasContents",
-            SetErrorType::NodeHasChildren => "nodeHasChildren",
-            SetErrorType::CalendarHasEvent => "calendarHasEvent",
-            SetErrorType::NoSupportedScheduleMethods => "noSupportedScheduleMethods",
-            SetErrorType::MdnAlreadySent => "mdnAlreadySent",
-            SetErrorType::ObjectIsLinked => "objectIsLinked",
-            SetErrorType::InvalidForeignKey => "invalidForeignKey",
-            SetErrorType::PrimaryKeyViolation => "primaryKeyViolation",
-            SetErrorType::ValidationFailed => "validationFailed",
-        }
-    }
+    // Stalwart scheduling errors
+    #[serde(rename = "invitationLimit")]
+    InvitationLimit,
+    #[serde(rename = "pollNotOpen")]
+    PollNotOpen,
+    #[serde(rename = "pollReminderTooSoon")]
+    PollReminderTooSoon,
+    #[serde(rename = "pollAllAnswered")]
+    PollAllAnswered,
+    #[serde(rename = "pollMailDisabled")]
+    PollMailDisabled,
+    #[serde(rename = "pollFinalizing")]
+    PollFinalizing,
+    #[serde(rename = "pollOutcomeChanged")]
+    PollOutcomeChanged,
+    #[serde(rename = "pollDeadlinePassed")]
+    PollDeadlinePassed,
+    #[serde(rename = "pollChoicePassed")]
+    PollChoicePassed,
 }
 
 impl<T: Property> SetError<T> {
@@ -254,6 +228,19 @@ impl<T: Property> SetError<T> {
         Self::new(SetErrorType::InvalidProperties)
     }
 
+    pub fn invalid_property(
+        property: impl Into<InvalidProperty<T>>,
+        description: impl Into<Cow<'static, str>>,
+    ) -> Self {
+        Self::invalid_properties()
+            .with_property(property)
+            .with_description(description)
+    }
+
+    pub fn not_an_object() -> Self {
+        Self::invalid_properties().with_description("Expected an object.")
+    }
+
     pub fn invalid_patch() -> Self {
         Self::new(SetErrorType::InvalidPatch)
     }
@@ -264,6 +251,12 @@ impl<T: Property> SetError<T> {
 
     pub fn not_found() -> Self {
         Self::new(SetErrorType::NotFound)
+    }
+
+    pub fn missing_blob(blob_id: MaybeInvalid<BlobId>) -> Self {
+        Self::blob_not_found()
+            .with_description("The blobId does not exist, or you do not have access to it.")
+            .with_not_found(vec![blob_id])
     }
 
     pub fn blob_not_found() -> Self {

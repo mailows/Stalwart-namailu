@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
  * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
  */
@@ -79,9 +79,7 @@ impl Server {
                 claims: claims.map(|claims| claims.to_string()),
                 issued_at,
                 expiry: issued_at + expiry_in,
-                credential_version: credential_version
-                    .filter(|_| !matches!(grant_type, GrantType::Rsvp))
-                    .unwrap_or_default(),
+                credential_version: credential_version.unwrap_or_default(),
                 grant: None,
             },
             account_name,

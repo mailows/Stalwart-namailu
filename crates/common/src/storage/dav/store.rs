@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
  * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
  */
@@ -250,12 +250,14 @@ impl ResourceChunkBuilder {
                 preferences,
                 etag,
                 metadata,
+                components,
             } => GroupwareResourceMetadata::Calendar {
                 name: self.push_arena_bytes(src.chunk.bytes_at(*name)),
                 acls: self.push_acls(src.chunk.acls_at(*acls)),
                 preferences: self.push_prefs(src.chunk.prefs_at(*preferences)),
                 etag: *etag,
                 metadata: *metadata,
+                components: *components,
             },
             GroupwareResourceMetadata::AddressBook {
                 name,
@@ -546,8 +548,8 @@ impl ResourceStore {
 
     pub fn find_by_uid<'x>(
         &'x self,
-        cached_uid: Cow<'x, str>,
-    ) -> impl Iterator<Item = GroupwareResourceRef<'x>> + 'x {
+        cached_uid: Cow<'_, str>,
+    ) -> impl Iterator<Item = GroupwareResourceRef<'x>> {
         let key = uid_key(cached_uid.as_bytes());
         let (tail, indexed) = self.chunks[self.run(false)]
             .split_last()

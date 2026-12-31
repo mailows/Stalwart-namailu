@@ -1,7 +1,7 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
- * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
+ * SPDX-License-Identifier: AGPL-3.0-only
  */
 
 use super::{
@@ -162,6 +162,7 @@ impl<'x> NoteWriter<'x> {
                             server_id: Some(ctx.server_id(target.mailbox_id, document_id)),
                             status: SyncStatus::SUCCESS,
                             uid: None,
+                            attachments: Vec::new(),
                         },
                         Err(status) => ItemReply::Add {
                             class: *class,
@@ -169,6 +170,7 @@ impl<'x> NoteWriter<'x> {
                             server_id: None,
                             status,
                             uid: None,
+                            attachments: Vec::new(),
                         },
                     };
                     writer.result.replies.push(reply);
@@ -246,7 +248,7 @@ impl<'x> NoteWriter<'x> {
                 .0
                 .iter()
                 .map(|name| name.as_ref())
-                .collect::<SmallVec<[&str; 8]>>();
+                .collect::<SmallVec<&str, 8>>();
             if !matches!(
                 AccountCategories::new(&self.exchange).add_keywords(
                     &self.server.core.email.limits,

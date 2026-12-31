@@ -1,7 +1,7 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
- * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
+ * SPDX-License-Identifier: AGPL-3.0-only
  */
 
 use crate::{
@@ -35,7 +35,6 @@ pub struct EmsmdbState {
     pub code_page: u32,
     pub lcid_sort: u32,
     pub lcid_string: u32,
-    pub sequence: u64,
     pub next_staged: u32,
     pub objects: Vec<ObjectSlot>,
     pub seen: Vec<MailboxCursor>,
@@ -419,7 +418,6 @@ impl EmsmdbState {
             code_page,
             lcid_sort,
             lcid_string,
-            sequence: 0,
             next_staged: 0,
             objects: Vec::new(),
             seen: Vec::new(),
@@ -523,7 +521,7 @@ impl EmsmdbState {
         })
     }
 
-    pub fn logon_mailboxes(&self, except: Option<u8>) -> SmallVec<[u32; MAX_LOGON_MAILBOXES]> {
+    pub fn logon_mailboxes(&self, except: Option<u8>) -> SmallVec<u32, MAX_LOGON_MAILBOXES> {
         let mut mailboxes = SmallVec::new();
         for (logon_id, logon) in self.logons() {
             if except != Some(logon_id) && !mailboxes.contains(&logon.mailbox_id) {
@@ -533,8 +531,8 @@ impl EmsmdbState {
         mailboxes
     }
 
-    pub fn notify_mailboxes(&self) -> SmallVec<[u32; MAX_LOGON_MAILBOXES]> {
-        let logons: SmallVec<[(u8, u32); MAX_LOGON_MAILBOXES]> = self
+    pub fn notify_mailboxes(&self) -> SmallVec<u32, MAX_LOGON_MAILBOXES> {
+        let logons: SmallVec<(u8, u32), MAX_LOGON_MAILBOXES> = self
             .logons()
             .map(|(logon_id, logon)| (logon_id, logon.mailbox_id))
             .collect();
@@ -679,13 +677,19 @@ impl EmsmdbState {
     }
 
     pub fn attach_staged(&mut self, from: Handle, mailbox_id: u32, message: u64, id: u32) {
-        let own = matches!(self.get(from), Some(ServerObject::Message(_))).then_some(from.index());
+        let own =
+            matches!(self.get(from), Some(ServerObject::Message(object)) if object.path.is_empty())
+                .then_some(from.index());
         let targets = self
             .objects
             .iter_mut()
             .enumerate()
             .filter_map(|(index, slot)| match slot.object.as_mut()? {
-                ServerObject::Message(_) if own.is_some_and(|own| own != index) => None,
+                ServerObject::Message(object)
+                    if object.path.is_empty() && own.is_some_and(|own| own != index) =>
+                {
+                    None
+                }
                 object => object.message_object_mut(),
             });
         for target in targets {

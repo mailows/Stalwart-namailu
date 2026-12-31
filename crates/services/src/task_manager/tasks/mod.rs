@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
  * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
  */
@@ -12,13 +12,14 @@ pub mod dkim;
 pub mod dns;
 pub mod external_public_keys;
 pub mod grantee_cleanup;
+pub mod imap_uids;
 pub mod imip;
 pub mod maintenance;
 pub mod merge_threads;
 pub mod rebuild_shares;
 pub mod report;
 // SPDX-SnippetBegin
-// SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+// SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
 // SPDX-License-Identifier: LicenseRef-SEL
 #[cfg(feature = "enterprise")]
 pub mod restore_item;
@@ -48,3 +49,5 @@ pub(crate) fn append_error(errors: &mut String, error: std::fmt::Arguments<'_>) 
     }
     let _ = errors.write_fmt(error);
 }
+
+pub(crate) use common::brand::email::logo_part;

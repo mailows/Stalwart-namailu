@@ -1,16 +1,19 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
  * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
  */
 
+pub mod container;
+pub mod delete;
 pub mod index;
 pub mod storage;
-pub mod write;
+pub mod transfer;
+pub mod writer;
 
 use crate::metadata::tracked_kinds;
 use calcard::vcard::VCard;
-use common::{DavName, storage::dav::PresenceBits};
+use common::{DavName, NO_ID, storage::dav::PresenceBits};
 use types::{acl::AclGrant, metadata::MetadataKinds};
 
 #[derive(
@@ -68,32 +71,83 @@ impl AddressBook {
     }
 
     pub fn preferences(&self, account_id: u32) -> &AddressBookPreferences {
-        if self.preferences.len() == 1 {
-            &self.preferences[0]
-        } else {
-            self.preferences
+        match self.personal_or_first(account_id) {
+            Some(preferences) => preferences,
+            None => AddressBookPreferences::empty(),
+        }
+    }
+
+    fn personal_or_first(&self, account_id: u32) -> Option<&AddressBookPreferences> {
+        match self.preferences.as_slice() {
+            [preferences] => Some(preferences),
+            preferences => preferences
                 .iter()
                 .find(|p| p.account_id == account_id)
-                .or_else(|| self.preferences.first())
-                .unwrap()
+                .or(preferences.first()),
         }
     }
 
     pub fn preferences_mut(&mut self, account_id: u32) -> &mut AddressBookPreferences {
-        let idx = if let Some(idx) = self
+        if let Some(idx) = self
             .preferences
             .iter()
             .position(|p| p.account_id == account_id)
         {
-            idx
-        } else {
-            let mut preferences = self.preferences[0].clone();
-            preferences.account_id = account_id;
-            self.preferences.push(preferences);
-            self.preferences.len() - 1
+            return &mut self.preferences[idx];
+        }
+
+        let preferences = AddressBookPreferences {
+            account_id,
+            ..self
+                .preferences
+                .first()
+                .unwrap_or_else(|| AddressBookPreferences::empty())
+                .clone()
+        };
+        self.preferences.push_mut(preferences)
+    }
+
+    pub fn personal_preferences(&self, account_id: u32) -> Option<&AddressBookPreferences> {
+        self.preferences.iter().find(|p| p.account_id == account_id)
+    }
+
+    pub fn inherit_owner_preferences(&mut self, account_id: u32, personal_id: u32) {
+        if account_id == personal_id || self.personal_preferences(personal_id).is_some() {
+            return;
+        }
+        let Some(owner) = self.personal_preferences(account_id).cloned() else {
+            return;
+        };
+        self.preferences.push(AddressBookPreferences {
+            account_id: personal_id,
+            ..owner
+        });
+    }
+
+    pub fn sync_owner_preferences(&mut self, account_id: u32, personal_id: u32) {
+        if account_id == personal_id {
+            return;
+        }
+        let Some(member) = self.personal_preferences(personal_id).cloned() else {
+            return;
+        };
+        *self.preferences_mut(account_id) = AddressBookPreferences {
+            account_id,
+            ..member
+        };
+    }
+}
+
+impl AddressBookPreferences {
+    pub fn empty() -> &'static Self {
+        static EMPTY: AddressBookPreferences = AddressBookPreferences {
+            account_id: NO_ID,
+            name: String::new(),
+            description: None,
+            sort_order: 0,
         };
 
-        &mut self.preferences[idx]
+        &EMPTY
     }
 }
 
@@ -102,15 +156,13 @@ impl ArchivedAddressBook {
         tracked_kinds(self.presence)
     }
 
-    pub fn preferences(&self, account_id: u32) -> &ArchivedAddressBookPreferences {
-        if self.preferences.len() == 1 {
-            &self.preferences[0]
-        } else {
-            self.preferences
+    pub fn preferences(&self, account_id: u32) -> Option<&ArchivedAddressBookPreferences> {
+        match self.preferences.as_slice() {
+            [preferences] => Some(preferences),
+            preferences => preferences
                 .iter()
                 .find(|p| p.account_id == account_id)
-                .or_else(|| self.preferences.first())
-                .unwrap()
+                .or(preferences.first()),
         }
     }
 }
@@ -159,5 +211,9 @@ impl ContactCard {
 impl ArchivedContactCard {
     pub fn metadata_kinds(&self) -> MetadataKinds {
         PresenceBits::CONTACT_CARD.kinds(self.flags.to_native())
+    }
+
+    pub fn addressbook_ids(&self) -> impl Iterator<Item = u32> + Clone {
+        self.names.iter().map(|name| name.parent_id.to_native())
     }
 }

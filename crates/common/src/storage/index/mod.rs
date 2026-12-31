@@ -1,15 +1,17 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
  * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
  */
 
 mod build;
+pub mod claim;
 pub mod object;
 pub mod presence;
 pub mod split;
 pub mod value;
 
+pub use claim::*;
 pub use object::*;
 pub use presence::*;
 pub use split::*;
@@ -30,7 +32,7 @@ pub enum RevokeCleanup {
 pub struct ObjectIndexBuilder<C, N> {
     changed_by: u32,
     // SPDX-SnippetBegin
-    // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+    // SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
     // SPDX-License-Identifier: LicenseRef-SEL
     #[cfg(feature = "enterprise")]
     tenant_id: Option<u32>,
@@ -53,7 +55,7 @@ impl<C, N> ObjectIndexBuilder<C, N> {
             current: None,
             changes: None,
             // SPDX-SnippetBegin
-            // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+            // SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
             // SPDX-License-Identifier: LicenseRef-SEL
             #[cfg(feature = "enterprise")]
             tenant_id: None,
@@ -93,17 +95,13 @@ impl<C, N> ObjectIndexBuilder<C, N> {
         self.changes.as_ref()
     }
 
-    pub fn changes_mut(&mut self) -> Option<&mut N> {
-        self.changes.as_mut()
-    }
-
     pub fn current(&self) -> Option<&C> {
         self.current.as_ref()
     }
 
     pub fn with_changed_by(mut self, ids: ChangedBy) -> Self {
         // SPDX-SnippetBegin
-        // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+        // SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
         // SPDX-License-Identifier: LicenseRef-SEL
         #[cfg(feature = "enterprise")]
         {
@@ -115,7 +113,7 @@ impl<C, N> ObjectIndexBuilder<C, N> {
     }
 
     // SPDX-SnippetBegin
-    // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+    // SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
     // SPDX-License-Identifier: LicenseRef-SEL
     #[cfg(feature = "enterprise")]
     pub fn with_tenant_id(mut self, tenant_id: Option<u32>) -> Self {
@@ -137,7 +135,7 @@ impl<C: CurrentObject, N: SerializableObject> IntoOperations for ObjectIndexBuil
                 // Insertion
                 for item in changes.index_values() {
                     // SPDX-SnippetBegin
-                    // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+                    // SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
                     // SPDX-License-Identifier: LicenseRef-SEL
                     #[cfg(feature = "enterprise")]
                     build_index(
@@ -160,10 +158,13 @@ impl<C: CurrentObject, N: SerializableObject> IntoOperations for ObjectIndexBuil
                 for (current, change) in current.index_values().zip(changes.index_values()) {
                     if current != change
                         || (self.pending_id.is_some()
-                            && matches!(change, IndexValue::ParentProperty { .. }))
+                            && matches!(
+                                change,
+                                IndexValue::ParentProperty { .. } | IndexValue::Claim(_)
+                            ))
                     {
                         // SPDX-SnippetBegin
-                        // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+                        // SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
                         // SPDX-License-Identifier: LicenseRef-SEL
                         #[cfg(feature = "enterprise")]
                         merge_index(
@@ -207,7 +208,7 @@ impl<C: CurrentObject, N: SerializableObject> IntoOperations for ObjectIndexBuil
                 current.assert(batch);
                 for item in current.index_values() {
                     // SPDX-SnippetBegin
-                    // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+                    // SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
                     // SPDX-License-Identifier: LicenseRef-SEL
                     #[cfg(feature = "enterprise")]
                     build_index(batch, item, self.changed_by, self.tenant_id, false, None);

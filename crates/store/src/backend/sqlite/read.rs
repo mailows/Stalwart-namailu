@@ -1,12 +1,12 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
  * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
  */
 
 use super::{SqliteStore, into_error};
 use crate::{
-    Deserialize, Fetch, IterateParams, Key, ValueKey, backend::ValueColumn, write::ValueClass,
+    Deserialize, Fetch, IterateParams, Key, ValueKey, backend::sql::ValueColumn, write::ValueClass,
 };
 use rusqlite::OptionalExtension;
 

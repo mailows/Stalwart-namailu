@@ -1,9 +1,10 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
- * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
+ * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+pub mod files;
 pub mod find;
 pub mod items;
 pub mod write;
@@ -12,17 +13,19 @@ use super::{
     filter::{Filter, FilterProp, PropValue, UnsupportedFilter},
     item::find::{SortKey, sort_key},
 };
-use crate::{contact_group::is_archived_group, store::FolderKind};
+use crate::{
+    contact_group::is_archived_group, groupware_write::event_send_state, store::FolderKind,
+};
 use bytes::Bytes;
-use calcard::{icalendar::ICalendar, vcard::VCard};
-use common::Server;
+use calcard::{common::timezone::Tz, icalendar::ICalendar, vcard::VCard};
+use common::{GroupwareResourceRef, Server};
 use exchange_proto::{
     convert::{
         ConvertError,
         context::{ConvertOptions, NoDirectory},
         ical::{
-            EventOccurrences, EventParts, event_mime_text, event_occurrences,
-            event_parts_to_message, task_to_message,
+            EventAttachmentRef, EventOccurrences, EventParts, SendState, event_attachments,
+            event_mime_text, event_occurrences, event_parts_to_message, task_to_message,
         },
         model::{MessageContent, PropBag},
         vcard::{contact_to_message, distlist_to_message, is_contact_group},
@@ -37,13 +40,12 @@ use exchange_proto::{
 };
 use groupware::{
     calendar::{
-        CalendarEventContent,
-        attendee_view::AttendeeView,
-        identity::CalendarAddresses,
-        privacy::{EventPrivacy, ICalendarPrivacy},
-        rights::EventAcl,
+        ArchivedCalendarEventContent, CalendarEvent, CalendarEventContent,
+        event::view::{EventView, LoadedAudience, SharedEvent},
+        identity::{CalendarAddresses, EventOwnership},
+        privacy::EventViewer,
     },
-    contact::ContactCardContent,
+    contact::{ContactCard, ContactCardContent},
 };
 use items::{GroupwareItems, LoadedItem};
 use smallvec::SmallVec;
@@ -81,6 +83,9 @@ pub(crate) trait GroupwareFields: Copy + Send + Sync {
         false
     }
     fn needs_kind(self) -> bool {
+        false
+    }
+    fn shows_rights(self) -> bool {
         false
     }
     fn event_parts(self) -> EventParts {
@@ -153,41 +158,50 @@ impl GroupwareKind {
     fn convert(
         self,
         content: &Archive<ArchiveBytes>,
-        view: EventView,
+        reader: EventReader<'_>,
         parts: EventParts,
+        send: SendState,
         options: &ConvertOptions<'_>,
+        zone: Tz,
     ) -> Option<Converted> {
         let converted = match self {
-            GroupwareKind::Contact => content
-                .deserialize::<ContactCardContent>()
-                .map(|content| contact_content(&content.card, options).map(Converted::plain)),
-            GroupwareKind::Task => content
-                .deserialize::<CalendarEventContent>()
-                .map(|content| view.apply(content.data.event))
-                .map(|ical| task_to_message(&ical, options).map(Converted::plain)),
-            GroupwareKind::Event => content
-                .deserialize::<CalendarEventContent>()
-                .map(|content| view.apply(content.data.event))
-                .map(|event| {
-                    let ical = &event;
-                    event_parts_to_message(ical, None, parts, &NoDirectory, options).map(
-                        |message| Converted {
-                            content: message,
-                            occurrences: parts
-                                .has(EventParts::OCCURRENCES)
-                                .then(|| {
-                                    event_occurrences(ical, parts.occurrence_bounds()).map(Box::new)
-                                })
-                                .flatten(),
-                            mime: parts
-                                .has(EventParts::MIME)
-                                .then(|| Bytes::from(event_mime_text(ical))),
-                        },
-                    )
-                }),
+            GroupwareKind::Contact => content.deserialize::<ContactCardContent>().map(|content| {
+                contact_content(&content.card, options)
+                    .ok()
+                    .map(Converted::plain)
+            }),
+            GroupwareKind::Task => reader.read(content).map(|event| {
+                let (ical, ownership) = event?;
+                task_to_message(&ical, options, zone)
+                    .ok()
+                    .map(|content| Converted {
+                        ownership,
+                        files: item_files(&ical),
+                        ..Converted::plain(content)
+                    })
+            }),
+            GroupwareKind::Event => reader.read(content).map(|event| {
+                let (ical, ownership) = event?;
+                event_parts_to_message(&ical, None, parts, send, &NoDirectory, options)
+                    .ok()
+                    .map(|content| Converted {
+                        content,
+                        ownership,
+                        occurrences: parts
+                            .has(EventParts::OCCURRENCES)
+                            .then(|| {
+                                event_occurrences(&ical, parts.occurrence_bounds()).map(Box::new)
+                            })
+                            .flatten(),
+                        mime: parts
+                            .has(EventParts::MIME)
+                            .then(|| Bytes::from(event_mime_text(&ical))),
+                        files: item_files(&ical),
+                    })
+            }),
         };
         match converted {
-            Ok(message) => message.ok(),
+            Ok(message) => message,
             Err(err) => {
                 trc::error!(err.caused_by(trc::location!()));
                 None
@@ -228,52 +242,131 @@ pub(crate) fn contact_content(
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum EventView<'x> {
-    Full,
-    Private,
-    HiddenAttendees(EventAcl, &'x CalendarAddresses),
+pub(crate) struct EventReader<'x> {
+    pub account_id: u32,
+    pub viewer: EventViewer,
+    pub audience: LoadedAudience<'x>,
+    pub cached: Option<GroupwareResourceRef<'x>>,
+    pub identities: Option<&'x CalendarAddresses>,
 }
 
-impl<'x> EventView<'x> {
-    pub fn of(privacy: EventPrivacy) -> Self {
-        match privacy {
-            EventPrivacy::Public => EventView::Full,
-            EventPrivacy::Private | EventPrivacy::Secret => EventView::Private,
-        }
+impl EventReader<'_> {
+    pub fn read(
+        &self,
+        content: &Archive<ArchiveBytes>,
+    ) -> trc::Result<Option<(ICalendar, Option<EventOwnership>)>> {
+        let content = content
+            .unarchive::<CalendarEventContent>()
+            .caused_by(trc::location!())?;
+        let ownership = self
+            .identities
+            .map(|identities| identities.archived_event_ownership(&content.unfiltered().event));
+        Ok(self.ical(content)?.map(|ical| (ical, ownership)))
     }
 
-    pub fn apply(self, mut event: ICalendar) -> ICalendar {
-        match self {
-            EventView::Full => event,
-            EventView::Private => event.into_private_view(),
-            EventView::HiddenAttendees(acl, identities) => {
-                AttendeeView::apply_for(&acl, identities, &mut event);
-                event
-            }
-        }
+    pub fn read_ical(&self, content: &Archive<ArchiveBytes>) -> trc::Result<Option<ICalendar>> {
+        let content = content
+            .unarchive::<CalendarEventContent>()
+            .caused_by(trc::location!())?;
+        self.ical(content)
+    }
+
+    fn ical(&self, content: &ArchivedCalendarEventContent) -> trc::Result<Option<ICalendar>> {
+        let cached = self.cached.as_ref();
+        self.audience
+            .view(
+                SharedEvent::cached(
+                    self.account_id,
+                    cached
+                        .and_then(|item| item.event_flags())
+                        .unwrap_or_default(),
+                    cached.map(|item| item.child_names()).unwrap_or_default(),
+                    content,
+                )
+                .seen_by(self.viewer),
+            )?
+            .map(EventView::into_ical)
+            .transpose()
     }
 }
 
 pub(crate) struct Converted {
     pub content: MessageContent,
+    pub ownership: Option<EventOwnership>,
     pub occurrences: Option<Box<EventOccurrences>>,
     pub mime: Option<Bytes>,
+    pub files: Vec<ItemFile>,
+}
+
+pub(crate) struct ItemFile {
+    pub reference: EventAttachmentRef,
+    pub name: Option<Box<str>>,
+    pub content_type: Option<Box<str>>,
+    pub size: usize,
 }
 
 impl Converted {
     fn plain(content: MessageContent) -> Self {
         Converted {
             content,
+            ownership: None,
             occurrences: None,
             mime: None,
+            files: Vec::new(),
         }
+    }
+}
+
+pub(crate) fn item_files(ical: &ICalendar) -> Vec<ItemFile> {
+    event_attachments(ical)
+        .map(|file| ItemFile {
+            reference: file.reference(),
+            name: file.name.map(Box::from),
+            content_type: file.content_type.map(Box::from),
+            size: file.data.len(),
+        })
+        .collect()
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct StoredState {
+    pub send: SendState,
+    pub size: Option<u32>,
+}
+
+impl Default for StoredState {
+    fn default() -> Self {
+        StoredState {
+            send: SendState::Unrecorded,
+            size: None,
+        }
+    }
+}
+
+impl StoredState {
+    pub fn of(collection: Collection, archive: &Archive<ArchiveBytes>) -> trc::Result<Self> {
+        match collection {
+            Collection::CalendarEvent => {
+                archive
+                    .unarchive::<CalendarEvent>()
+                    .map(|event| StoredState {
+                        send: event_send_state(event),
+                        size: Some(event.size.to_native()),
+                    })
+            }
+            Collection::ContactCard => archive.unarchive::<ContactCard>().map(|card| StoredState {
+                size: Some(card.size.to_native()),
+                ..StoredState::default()
+            }),
+            _ => Ok(StoredState::default()),
+        }
+        .caused_by(trc::location!())
     }
 }
 
 #[derive(Default)]
 pub(crate) struct VersionedArchives {
-    versions: Vec<(u32, u64)>,
+    versions: Vec<(u32, u64, StoredState)>,
     contents: Vec<(u32, Archive<ArchiveBytes>)>,
 }
 
@@ -301,9 +394,11 @@ impl VersionedArchives {
                     &[(content, documents), (Field::ARCHIVE, documents)],
                     |field, document_id, archive| {
                         if field == Field::ARCHIVE {
-                            archives
-                                .versions
-                                .push((document_id, change_id_of(archive.version)));
+                            archives.versions.push((
+                                document_id,
+                                change_id_of(archive.version),
+                                StoredState::of(collection, &archive).unwrap_or_default(),
+                            ));
                         } else {
                             archives.contents.push((document_id, archive));
                         }
@@ -320,9 +415,11 @@ impl VersionedArchives {
                     Field::ARCHIVE,
                     documents,
                     |document_id, archive| {
-                        archives
-                            .versions
-                            .push((document_id, change_id_of(archive.version)));
+                        archives.versions.push((
+                            document_id,
+                            change_id_of(archive.version),
+                            StoredState::of(collection, &archive).unwrap_or_default(),
+                        ));
                         Ok(true)
                     },
                 )
@@ -331,7 +428,7 @@ impl VersionedArchives {
         }
         archives
             .versions
-            .sort_unstable_by_key(|(document_id, _)| *document_id);
+            .sort_unstable_by_key(|(document_id, ..)| *document_id);
         archives
             .contents
             .sort_unstable_by_key(|(document_id, _)| *document_id);
@@ -339,11 +436,21 @@ impl VersionedArchives {
     }
 
     pub fn change_id(&self, document_id: u32) -> Option<u64> {
+        self.version(document_id)
+            .map(|(_, change_id, _)| *change_id)
+    }
+
+    pub fn state(&self, document_id: u32) -> StoredState {
+        self.version(document_id)
+            .map(|(.., state)| *state)
+            .unwrap_or_default()
+    }
+
+    fn version(&self, document_id: u32) -> Option<&(u32, u64, StoredState)> {
         self.versions
-            .binary_search_by_key(&document_id, |(document_id, _)| *document_id)
+            .binary_search_by_key(&document_id, |(document_id, ..)| *document_id)
             .ok()
             .and_then(|position| self.versions.get(position))
-            .map(|(_, change_id)| *change_id)
     }
 
     pub fn content(&self, document_id: u32) -> Option<&Archive<ArchiveBytes>> {
@@ -371,13 +478,13 @@ pub(crate) enum Selection<'r, 'a, P> {
 
 pub(crate) struct FindPlan<'r, 'a, P> {
     filter: Option<Filter<'r, 'a, P>>,
-    order: SmallVec<[(P, SortDirection); 2]>,
+    order: SmallVec<(P, SortDirection), 2>,
 }
 
 pub(crate) struct Candidate<R> {
     pub item: R,
     document_id: u32,
-    keys: SmallVec<[SortKey; 2]>,
+    keys: SmallVec<SortKey, 2>,
 }
 
 impl<'r, 'a, P: FilterProp> Selection<'r, 'a, P> {

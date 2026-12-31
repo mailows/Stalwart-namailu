@@ -1,7 +1,7 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
- * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
+ * SPDX-License-Identifier: AGPL-3.0-only
  */
 
 mod body;
@@ -363,7 +363,11 @@ impl RopContext<'_, '_> {
                 )
             });
         }
-        if !table.sort.is_empty() {
+        if table.sort.is_empty() {
+            if table.kind == (TableKind::Contents { associated: false }) {
+                rows.reverse();
+            }
+        } else {
             let mut keyed = rows
                 .into_iter()
                 .map(|row| {

@@ -1,19 +1,19 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
  * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
  */
 
 // This file is auto-generated. Do not edit directly.
 
-pub const TOTAL_EVENT_COUNT: usize = 681;
-pub const TOTAL_METRIC_COUNT: usize = 402;
+pub const TOTAL_EVENT_COUNT: usize = 696;
+pub const TOTAL_METRIC_COUNT: usize = 403;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum EventType {
     Acme(AcmeEvent),
     // SPDX-SnippetBegin
-    // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+    // SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
     // SPDX-License-Identifier: LicenseRef-SEL
     #[cfg(feature = "enterprise")]
     Ai(AiEvent),
@@ -50,8 +50,9 @@ pub enum EventType {
     Queue(QueueEvent),
     Registry(RegistryEvent),
     Resource(ResourceEvent),
+    Scheduling(SchedulingEvent),
     // SPDX-SnippetBegin
-    // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+    // SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
     // SPDX-License-Identifier: LicenseRef-SEL
     #[cfg(feature = "enterprise")]
     Scim(ScimEvent),
@@ -97,7 +98,7 @@ pub enum AcmeEvent {
 }
 
 // SPDX-SnippetBegin
-// SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+// SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
 // SPDX-License-Identifier: LicenseRef-SEL
 #[cfg(feature = "enterprise")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -133,6 +134,7 @@ pub enum AuthEvent {
     Warning = 578,
     CredentialExpired = 260,
     Unavailable = 674,
+    CredentialsRequired = 695,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -181,6 +183,7 @@ pub enum ClusterEvent {
     MessageSkipped = 42,
     MessageInvalid = 44,
     NodeIdRenewed = 259,
+    InMemoryStoreNotShared = 693,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -438,6 +441,7 @@ pub enum JmapEvent {
     FromAccountNotSupportedByMethod = 654,
     NotFound = 208,
     CannotCalculateChanges = 203,
+    TooManyChanges = 694,
     UnknownDataType = 214,
     UnknownCapability = 213,
     NotJson = 209,
@@ -464,7 +468,7 @@ pub enum LimitEvent {
     Quota = 226,
     BlobQuota = 221,
     // SPDX-SnippetBegin
-    // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+    // SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
     // SPDX-License-Identifier: LicenseRef-SEL
     #[cfg(feature = "enterprise")]
     TenantQuota = 536,
@@ -680,8 +684,24 @@ pub enum ResourceEvent {
     ApplicationUnpacked = 585,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u16)]
+pub enum SchedulingEvent {
+    BookingCreated = 682,
+    BookingConfirmed = 683,
+    BookingChanged = 684,
+    BookingExpired = 685,
+    PollCreated = 691,
+    PollFinalized = 686,
+    PollChanged = 687,
+    PollResponse = 688,
+    MessageFailed = 689,
+    RequestRefused = 690,
+    VideoProviderError = 692,
+}
+
 // SPDX-SnippetBegin
-// SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+// SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
 // SPDX-License-Identifier: LicenseRef-SEL
 #[cfg(feature = "enterprise")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -737,7 +757,7 @@ pub enum ServerEvent {
     StartupError = 378,
     ThreadError = 379,
     // SPDX-SnippetBegin
-    // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+    // SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
     // SPDX-License-Identifier: LicenseRef-SEL
     #[cfg(feature = "enterprise")]
     Licensing = 375,
@@ -928,7 +948,7 @@ pub enum StoreEvent {
     DataStorePurged = 352,
     DataStoreBackedUp = 673,
     // SPDX-SnippetBegin
-    // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+    // SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
     // SPDX-License-Identifier: LicenseRef-SEL
     #[cfg(feature = "enterprise")]
     BlobMirrorDown = 675,
@@ -965,12 +985,14 @@ pub enum TaskManagerEvent {
 #[repr(u16)]
 pub enum TelemetryEvent {
     // SPDX-SnippetBegin
-    // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+    // SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
     // SPDX-License-Identifier: LicenseRef-SEL
     #[cfg(feature = "enterprise")]
     AlertEvent = 531,
     #[cfg(feature = "enterprise")]
     AlertMessage = 349,
+    #[cfg(feature = "enterprise")]
+    AlertError = 681,
     // SPDX-SnippetEnd
     LogError = 518,
     WebhookError = 522,
@@ -981,7 +1003,7 @@ pub enum TelemetryEvent {
     EventsDropped = 601,
     MetricsCollected = 135,
     // SPDX-SnippetBegin
-    // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+    // SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
     // SPDX-License-Identifier: LicenseRef-SEL
     #[cfg(feature = "enterprise")]
     MetricsStored = 350,
@@ -1044,7 +1066,7 @@ pub enum MetricType {
     AcmeTokenNotFound = 33,
     AcmeError = 34,
     // SPDX-SnippetBegin
-    // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+    // SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
     // SPDX-License-Identifier: LicenseRef-SEL
     #[cfg(feature = "enterprise")]
     AiRequestTime = 333,
@@ -1070,6 +1092,7 @@ pub enum MetricType {
     AuthFailed = 40,
     AuthTooManyAttempts = 41,
     AuthError = 42,
+    AuthCredentialsRequired = 402,
     CacheMessagesSize = 348,
     CacheMessagesLargeSize = 349,
     CacheSize = 350,
@@ -1227,7 +1250,7 @@ pub enum MetricType {
     LimitQuota = 141,
     LimitBlobQuota = 142,
     // SPDX-SnippetBegin
-    // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+    // SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
     // SPDX-License-Identifier: LicenseRef-SEL
     #[cfg(feature = "enterprise")]
     LimitTenantQuota = 143,
@@ -1314,7 +1337,7 @@ pub enum MetricType {
     SearchIndexPendingContacts = 356,
     SearchIndexPendingFile = 357,
     // SPDX-SnippetBegin
-    // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+    // SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
     // SPDX-License-Identifier: LicenseRef-SEL
     #[cfg(feature = "enterprise")]
     SearchIndexPendingTracing = 358,
@@ -1438,7 +1461,7 @@ pub enum MetricType {
     StoreBlobWrite = 310,
     StoreBlobDelete = 311,
     // SPDX-SnippetBegin
-    // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+    // SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
     // SPDX-License-Identifier: LicenseRef-SEL
     #[cfg(feature = "enterprise")]
     StoreBlobMirrorDown = 399,
@@ -1456,7 +1479,7 @@ pub enum MetricType {
     TaskManagerBlobNotFound = 312,
     TaskManagerMetadataNotFound = 313,
     // SPDX-SnippetBegin
-    // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+    // SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
     // SPDX-License-Identifier: LicenseRef-SEL
     #[cfg(feature = "enterprise")]
     TelemetryAlertEvent = 322,
@@ -1566,7 +1589,7 @@ pub enum Key {
     ResourceUid = 85,
     Script = 86,
     // SPDX-SnippetBegin
-    // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+    // SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
     // SPDX-License-Identifier: LicenseRef-SEL
     #[cfg(feature = "enterprise")]
     Model = 87,

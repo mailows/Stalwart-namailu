@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
  * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
  */
@@ -1140,7 +1140,9 @@ impl Zone {
 }
 
 impl Field for () {
-    fn read(_: &mut crate::bytecode::cursor::Cursor<'_>) -> crate::bytecode::Decoded<Self> {
+    fn read<V: crate::bytecode::cursor::Visitor>(
+        _: &mut crate::bytecode::cursor::Cursor<'_, V>,
+    ) -> crate::bytecode::Decoded<Self> {
         Ok(())
     }
 

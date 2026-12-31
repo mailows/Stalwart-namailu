@@ -1,24 +1,24 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
  * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
  */
 
-use super::{AlarmDelta, ArchivedCalendarEventData};
+use super::{AlarmDelta, ArchivedCalendarEventData, alarm::CalendarView};
 use crate::calendar::CalendarEventData;
 use ahash::AHashSet;
 use calcard::{
     common::{
         DateTimeResult,
-        timezone::{Tz, ZonedDateTime},
+        timezone::{NaiveTimestamp, Tz, ZonedDateTime},
     },
     icalendar::{
         ArchivedICalendarComponent, ArchivedICalendarParameterName, ICalendarComponent,
         ICalendarParameterName, ICalendarProperty, ICalendarValue,
     },
 };
-use jiff::{SignedDuration, Timestamp, civil::DateTime};
-use std::str::FromStr;
+use jiff::{Timestamp, civil::DateTime};
+use std::{cell::LazyCell, str::FromStr};
 use store::write::bitpack::BitpackIterator;
 use types::{OverlapCondition, OverlapRule, TimeRange};
 use utils::codec::leb128::Leb128;
@@ -26,27 +26,8 @@ use utils::codec::leb128::Leb128;
 const RECURRENCE_KEY_EPOCH: i64 = -2208988800;
 const RECURRENCE_KEY_GRANULARITY: i64 = 60;
 pub const SECONDS_PER_DAY: i64 = 86_400;
-const NAIVE_EPOCH: DateTime = DateTime::constant(1970, 1, 1, 0, 0, 0, 0);
 pub const MAX_UTC_OFFSET: i64 = SECONDS_PER_DAY;
 const EXPANSION_SKIP_MARGIN: i64 = 2 * MAX_UTC_OFFSET;
-
-pub trait NaiveTimestamp: Sized {
-    fn naive_timestamp(&self) -> i64;
-
-    fn from_naive_timestamp(timestamp: i64) -> Option<Self>;
-}
-
-impl NaiveTimestamp for DateTime {
-    fn naive_timestamp(&self) -> i64 {
-        self.duration_since(NAIVE_EPOCH).as_secs()
-    }
-
-    fn from_naive_timestamp(timestamp: i64) -> Option<Self> {
-        NAIVE_EPOCH
-            .checked_add(SignedDuration::from_secs(timestamp))
-            .ok()
-    }
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct RecurrenceKey(u32);
@@ -93,90 +74,123 @@ impl RecurrenceId {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecurrenceZone {
+    Series(Tz),
+    Named(Tz),
+    Component(Tz),
+}
+
+impl RecurrenceZone {
+    pub fn tz(self) -> Tz {
+        match self {
+            RecurrenceZone::Series(tz)
+            | RecurrenceZone::Named(tz)
+            | RecurrenceZone::Component(tz) => tz,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SeriesRecurrence {
+    pub id: RecurrenceId,
+    pub zone: RecurrenceZone,
+    pub is_this_and_future: bool,
+}
+
+pub struct RecurrenceEntry<'x> {
+    tz_id: Option<&'x str>,
+    date_time: DateTimeResult,
+    is_this_and_future: bool,
+}
+
+impl RecurrenceEntry<'_> {
+    fn named_tz(&self) -> Option<Tz> {
+        self.tz_id.and_then(|tz_id| Tz::from_str(tz_id).ok())
+    }
+
+    fn resolve(&self, tz: Tz) -> Option<RecurrenceId> {
+        let date_time = self.date_time.to_date_time_with_tz(tz)?.with_timezone(tz);
+        Some(RecurrenceId {
+            utc: date_time.timestamp(),
+            naive: date_time.naive_timestamp(),
+        })
+    }
+}
+
 pub trait ComponentRecurrenceId {
-    fn recurrence_id(&self, fallback_tz: Tz) -> Option<RecurrenceId>;
+    fn recurrence_entry(&self) -> Option<RecurrenceEntry<'_>>;
 
-    fn recurrence_tz(&self, fallback_tz: Tz) -> Option<Tz>;
+    fn recurrence_id(&self, fallback_tz: Tz) -> Option<RecurrenceId> {
+        let entry = self.recurrence_entry()?;
+        entry.resolve(entry.named_tz().unwrap_or(fallback_tz))
+    }
 
-    fn this_and_future_tz(&self, fallback_tz: Tz) -> Option<Tz>;
+    fn series_recurrence(
+        &self,
+        component_tz: Tz,
+        series_tz: impl FnOnce() -> Option<Tz>,
+    ) -> Option<SeriesRecurrence> {
+        let entry = self.recurrence_entry()?;
+        let named_tz = entry.named_tz();
+        let tz = named_tz.unwrap_or(component_tz);
+        let id = entry.resolve(tz)?;
+        let (id, zone) = match named_tz.or(entry.date_time.tz()).and_then(|_| series_tz()) {
+            Some(series_tz) => (
+                if series_tz == tz {
+                    id
+                } else {
+                    RecurrenceId::from_utc(id.utc, series_tz)?
+                },
+                RecurrenceZone::Series(series_tz),
+            ),
+            None => (
+                id,
+                named_tz.map_or(RecurrenceZone::Component(tz), RecurrenceZone::Named),
+            ),
+        };
+        Some(SeriesRecurrence {
+            id,
+            zone,
+            is_this_and_future: entry.is_this_and_future,
+        })
+    }
 }
 
 impl ComponentRecurrenceId for ArchivedICalendarComponent {
-    fn recurrence_id(&self, fallback_tz: Tz) -> Option<RecurrenceId> {
+    fn recurrence_entry(&self) -> Option<RecurrenceEntry<'_>> {
         let entry = self.property(&ICalendarProperty::RecurrenceId)?;
-        resolve_recurrence_id(
-            entry.tz_id(),
-            entry
+        Some(RecurrenceEntry {
+            tz_id: entry.tz_id(),
+            date_time: entry
                 .values
                 .first()?
                 .as_partial_date_time()?
                 .to_date_time()?,
-            fallback_tz,
-        )
-    }
-
-    fn recurrence_tz(&self, fallback_tz: Tz) -> Option<Tz> {
-        self.property(&ICalendarProperty::RecurrenceId)
-            .map(|entry| resolve_tz(entry.tz_id(), fallback_tz))
-    }
-
-    fn this_and_future_tz(&self, fallback_tz: Tz) -> Option<Tz> {
-        let entry = self.property(&ICalendarProperty::RecurrenceId)?;
-        entry
-            .params
-            .iter()
-            .any(|param| param.name == ArchivedICalendarParameterName::Range)
-            .then(|| resolve_tz(entry.tz_id(), fallback_tz))
+            is_this_and_future: entry
+                .params
+                .iter()
+                .any(|param| param.name == ArchivedICalendarParameterName::Range),
+        })
     }
 }
 
 impl ComponentRecurrenceId for ICalendarComponent {
-    fn recurrence_id(&self, fallback_tz: Tz) -> Option<RecurrenceId> {
+    fn recurrence_entry(&self) -> Option<RecurrenceEntry<'_>> {
         let entry = self.property(&ICalendarProperty::RecurrenceId)?;
-        resolve_recurrence_id(
-            entry.tz_id(),
-            entry
+        Some(RecurrenceEntry {
+            tz_id: entry.tz_id(),
+            date_time: entry
                 .values
                 .first()?
                 .as_partial_date_time()?
                 .to_date_time()?,
-            fallback_tz,
-        )
+            is_this_and_future: entry
+                .params
+                .iter()
+                .any(|param| param.name == ICalendarParameterName::Range),
+        })
     }
-
-    fn recurrence_tz(&self, fallback_tz: Tz) -> Option<Tz> {
-        self.property(&ICalendarProperty::RecurrenceId)
-            .map(|entry| resolve_tz(entry.tz_id(), fallback_tz))
-    }
-
-    fn this_and_future_tz(&self, fallback_tz: Tz) -> Option<Tz> {
-        let entry = self.property(&ICalendarProperty::RecurrenceId)?;
-        entry
-            .params
-            .iter()
-            .any(|param| param.name == ICalendarParameterName::Range)
-            .then(|| resolve_tz(entry.tz_id(), fallback_tz))
-    }
-}
-
-fn resolve_tz(tz_id: Option<&str>, fallback_tz: Tz) -> Tz {
-    tz_id
-        .and_then(|tz_id| Tz::from_str(tz_id).ok())
-        .unwrap_or(fallback_tz)
-}
-
-fn resolve_recurrence_id(
-    tz_id: Option<&str>,
-    date_time: DateTimeResult,
-    fallback_tz: Tz,
-) -> Option<RecurrenceId> {
-    let tz = resolve_tz(tz_id, fallback_tz);
-    let date_time = date_time.to_date_time_with_tz(tz)?.with_timezone(tz);
-
-    Some(RecurrenceId {
-        utc: date_time.timestamp(),
-        naive: date_time.naive_timestamp(),
-    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -201,7 +215,7 @@ impl RecurrenceShift {
         Some(RecurrenceShift {
             tz,
             nominal: start_naive - recurrence_naive,
-            exact: resolve_local(tz, start_naive)? - recurrence_id.utc,
+            exact: tz.resolve_local(start_naive)? - recurrence_id.utc,
         })
     }
 
@@ -214,7 +228,7 @@ impl RecurrenceShift {
     ) -> Option<RecurrenceId> {
         if tz == self.tz {
             let naive = start_naive - self.nominal;
-            let utc = resolve_local(tz, naive)?;
+            let utc = tz.resolve_local(naive)?;
             if recurrence_tz == tz {
                 Some(RecurrenceId { utc, naive })
             } else {
@@ -311,6 +325,10 @@ impl ArchivedCalendarEventData {
             .and_then(|range| Tz::from_id(range.start_tz.to_native()))
     }
 
+    pub fn series_tz(&self) -> Option<Tz> {
+        self.event.series_tz()
+    }
+
     pub fn expand(
         &self,
         default_tz: Tz,
@@ -340,6 +358,8 @@ trait ExpansionSource {
 
     fn component(&self, comp_id: u32) -> Option<&Self::Component>;
 
+    fn calendar_tz(&self) -> Option<Tz>;
+
     fn expand_instances(
         &self,
         default_tz: Tz,
@@ -349,6 +369,7 @@ trait ExpansionSource {
         let time_ranges = self.time_ranges();
         let mut expansion = Vec::with_capacity(time_ranges.size_hint().0);
         let base_offset = self.base_offset();
+        let series_tz = LazyCell::new(|| self.calendar_tz());
         let mut shifts = ThisAndFutureShifts::default();
 
         'outer: for (range_index, range) in time_ranges.clone().enumerate() {
@@ -361,13 +382,16 @@ trait ExpansionSource {
             let flags = RangeFlags::from_bits(range.flags);
             let condition = flags.condition();
             let component_tz = Tz::from_id(range.start_tz)?;
-            let mut own_recurrence_id = time_ranges
-                .clone()
-                .take(range_index)
-                .all(|prior| prior.id != range.id)
-                .then(|| component.recurrence_id(component_tz))
-                .flatten();
-            let this_and_future_tz = component.this_and_future_tz(component_tz);
+            let recurrence = component.series_recurrence(component_tz, || *series_tz);
+            let mut own_recurrence_id = recurrence.map(|recurrence| recurrence.id).filter(|_| {
+                time_ranges
+                    .clone()
+                    .take(range_index)
+                    .all(|prior| prior.id != range.id)
+            });
+            let this_and_future_tz = recurrence
+                .filter(|recurrence| recurrence.is_this_and_future)
+                .map(|recurrence| recurrence.zone.tz());
             let mut start_tz = component_tz;
             let mut end_tz = Tz::from_id(range.end_tz)?;
 
@@ -469,6 +493,10 @@ trait ExpansionSource {
 impl ExpansionSource for ArchivedCalendarEventData {
     type Component = ArchivedICalendarComponent;
 
+    fn calendar_tz(&self) -> Option<Tz> {
+        self.series_tz()
+    }
+
     fn base_offset(&self) -> i64 {
         self.base_offset.to_native()
     }
@@ -491,6 +519,10 @@ impl ExpansionSource for ArchivedCalendarEventData {
 
 impl ExpansionSource for CalendarEventData {
     type Component = ICalendarComponent;
+
+    fn calendar_tz(&self) -> Option<Tz> {
+        self.series_tz()
+    }
 
     fn base_offset(&self) -> i64 {
         self.base_offset
@@ -529,6 +561,10 @@ impl CalendarEventData {
             .and_then(|range| Tz::from_id(range.start_tz))
     }
 
+    pub fn series_tz(&self) -> Option<Tz> {
+        self.event.series_tz()
+    }
+
     pub fn expand_from_ids(
         &self,
         keys: &mut AHashSet<RecurrenceKey>,
@@ -536,6 +572,7 @@ impl CalendarEventData {
     ) -> Option<Vec<CalendarEventExpansion>> {
         let mut expansion = Vec::with_capacity(keys.len());
         let base_offset = self.base_offset;
+        let series_tz = LazyCell::new(|| self.series_tz());
         let mut shifts = ThisAndFutureShifts::default();
 
         for (range_index, range) in self.time_ranges.iter().enumerate() {
@@ -546,14 +583,16 @@ impl CalendarEventData {
             let duration = range.duration as i64;
             let flags = RangeFlags::from_bits(range.flags);
             let component_tz = Tz::from_id(range.start_tz)?;
-            let mut own_recurrence_id = self
-                .time_ranges
-                .iter()
-                .take(range_index)
-                .all(|prior| prior.id != range.id)
-                .then(|| component.recurrence_id(component_tz))
-                .flatten();
-            let this_and_future_tz = component.this_and_future_tz(component_tz);
+            let recurrence = component.series_recurrence(component_tz, || *series_tz);
+            let mut own_recurrence_id = recurrence.map(|recurrence| recurrence.id).filter(|_| {
+                self.time_ranges
+                    .iter()
+                    .take(range_index)
+                    .all(|prior| prior.id != range.id)
+            });
+            let this_and_future_tz = recurrence
+                .filter(|recurrence| recurrence.is_this_and_future)
+                .map(|recurrence| recurrence.zone.tz());
             let mut start_tz = component_tz;
             let mut end_tz = Tz::from_id(range.end_tz)?;
 
@@ -686,16 +725,14 @@ impl CalendarEventData {
                     (None, Some(ICalendarValue::Duration(duration))) => effective_tz(start_tz)
                         .from_local(start_date_time.date_time)?
                         .checked_add_nominal(duration.to_nominal()?)?,
-                    (None, _) if !start.has_time() => resolve_local_zoned(
-                        effective_tz(end_tz),
-                        start_date_naive + SECONDS_PER_DAY,
-                    )?,
-                    (None, _) => resolve_local_zoned(effective_tz(end_tz), start_date_naive)?,
+                    (None, _) if !start.has_time() => effective_tz(end_tz)
+                        .resolve_local_zoned(start_date_naive + SECONDS_PER_DAY)?,
+                    (None, _) => effective_tz(end_tz).resolve_local_zoned(start_date_naive)?,
                 };
                 (start_tz, end)
             }
         };
-        let start_zoned = resolve_local_zoned(effective_tz(component_tz), start_date_naive)?;
+        let start_zoned = effective_tz(component_tz).resolve_local_zoned(start_date_naive)?;
 
         Some(CalendarEventExpansion {
             comp_id,
@@ -781,12 +818,21 @@ impl RangeFlags {
     }
 }
 
-pub fn resolve_local(tz: Tz, naive_secs: i64) -> Option<i64> {
-    resolve_local_zoned(tz, naive_secs).map(|dt| dt.timestamp())
+pub trait LocalTimeResolver {
+    fn resolve_local(self, naive_secs: i64) -> Option<i64>;
+
+    fn resolve_local_zoned(self, naive_secs: i64) -> Option<ZonedDateTime>;
 }
 
-pub fn resolve_local_zoned(tz: Tz, naive_secs: i64) -> Option<ZonedDateTime> {
-    tz.from_local(DateTime::from_naive_timestamp(naive_secs)?)
+impl LocalTimeResolver for Tz {
+    fn resolve_local(self, naive_secs: i64) -> Option<i64> {
+        self.resolve_local_zoned(naive_secs)
+            .map(|dt| dt.timestamp())
+    }
+
+    fn resolve_local_zoned(self, naive_secs: i64) -> Option<ZonedDateTime> {
+        self.from_local(DateTime::from_naive_timestamp(naive_secs)?)
+    }
 }
 
 #[cfg(all(test, stalwart_tests))]

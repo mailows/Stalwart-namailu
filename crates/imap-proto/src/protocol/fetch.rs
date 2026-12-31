@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
  * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
  */
@@ -43,12 +43,11 @@ impl Flag {
 }
 
 impl Attribute {
-    pub fn header_fields(&self) -> Option<&[String]> {
+    pub fn header_fields(&self) -> Option<&Section> {
         match self {
-            Attribute::BodySection { sections, .. } => match sections.last() {
-                Some(Section::HeaderFields { fields, .. }) => Some(fields),
-                _ => None,
-            },
+            Attribute::BodySection { sections, .. } => sections
+                .last()
+                .filter(|section| matches!(section, Section::HeaderFields { .. })),
             _ => None,
         }
     }

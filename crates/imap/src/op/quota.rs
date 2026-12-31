@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
  * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
  */
@@ -163,6 +163,22 @@ impl<T: SessionStream> SessionData<T> {
                 .code(ResponseCode::TryCreate)
                 .id(arguments.tag));
         };
+
+        if !self.access_token.is_member(account_id) {
+            trc::event!(
+                Imap(trc::ImapEvent::GetQuota),
+                SpanId = self.session_id,
+                MailboxName = arguments.name.clone(),
+                Elapsed = op_start.elapsed()
+            );
+
+            return Ok(StatusResponse::ok("GETQUOTAROOT successful.")
+                .with_tag(arguments.tag)
+                .serialize_after(&Response {
+                    quota_root_items: vec![arguments.name],
+                    quota_items: vec![],
+                }));
+        }
 
         // Obtain access token for mailbox
         let account = self

@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
  * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
  */
@@ -13,7 +13,7 @@ use std::mem;
 use utils::DomainPart;
 
 use crate::core::{SessionAddress, SessionData};
-use email::message::delivery::ORCPT_ADDR_TYPE;
+use email::message::delivery::{ORCPT_ADDR_TYPE, ORCPT_UTF8_ADDR_TYPE};
 
 impl SessionData {
     pub fn apply_envelope_modification(&mut self, envelope: Envelope, mut value: String) {
@@ -39,14 +39,7 @@ impl SessionData {
                     mail_from.address_lcase = address_lcase;
                     mail_from.domain = domain;
                 } else {
-                    self.mail_from = SessionAddress {
-                        address,
-                        address_lcase,
-                        domain,
-                        flags: 0,
-                        dsn_info: None,
-                    }
-                    .into();
+                    self.mail_from = SessionAddress::with_lcase(address, address_lcase).into();
                 }
             }
             Envelope::To => {
@@ -61,13 +54,8 @@ impl SessionData {
                             rcpt_to.mark_rewritten(received);
                         }
                     } else {
-                        self.rcpt_to.push(SessionAddress {
-                            address: value,
-                            address_lcase,
-                            domain,
-                            flags: 0,
-                            dsn_info: None,
-                        });
+                        self.rcpt_to
+                            .push(SessionAddress::with_lcase(value, address_lcase));
                     }
                 }
             }
@@ -122,8 +110,11 @@ impl SessionData {
             }
             Envelope::Orcpt => {
                 if let Some(rcpt_to) = self.rcpt_to.last_mut() {
-                    if value.starts_with(ORCPT_ADDR_TYPE) {
-                        value.drain(..ORCPT_ADDR_TYPE.len());
+                    if let Some(addr_type) = [ORCPT_ADDR_TYPE, ORCPT_UTF8_ADDR_TYPE]
+                        .into_iter()
+                        .find(|addr_type| value.starts_with(addr_type))
+                    {
+                        value.drain(..addr_type.len());
                     }
                     rcpt_to.dsn_info = value.into();
                 }

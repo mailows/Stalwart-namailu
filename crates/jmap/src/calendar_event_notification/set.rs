@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
  * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
  */
@@ -69,7 +69,6 @@ impl CalendarEventNotificationSet for Server {
             );
         }
 
-        // Process updates
         for (id, _) in request.unwrap_update() {
             response.not_updated.append(
                 id,
@@ -77,7 +76,6 @@ impl CalendarEventNotificationSet for Server {
             );
         }
 
-        // Process deletions
         for id in response.collect_will_destroy(request.unwrap_destroy()) {
             let document_id = id.document_id();
 
@@ -115,7 +113,6 @@ impl CalendarEventNotificationSet for Server {
             response.destroyed.push(id);
         }
 
-        // Write changes
         if !batch.is_empty() {
             let change_id = self
                 .commit_batch(batch)

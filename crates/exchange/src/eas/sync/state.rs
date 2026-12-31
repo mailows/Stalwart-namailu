@@ -1,7 +1,7 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
- * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
+ * SPDX-License-Identifier: AGPL-3.0-only
  */
 
 use exchange_proto::eas::{
@@ -26,11 +26,11 @@ pub struct CollectionOptions {
     pub window_size: Option<u32>,
     pub deletes_as_moves: Option<bool>,
     pub conversation_mode: Option<bool>,
-    pub options: SmallVec<[SyncOptions; 2]>,
+    pub options: SmallVec<SyncOptions, 2>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
-pub struct SupportedFields(Option<SmallVec<[Tag; 16]>>);
+pub struct SupportedFields(Option<SmallVec<Tag, 16>>);
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ClientView {
@@ -96,7 +96,7 @@ impl CollectionOptions {
 
 impl SupportedFields {
     pub fn new(tags: Option<&[Tag]>) -> Self {
-        SupportedFields(tags.map(SmallVec::from_slice))
+        SupportedFields(tags.map(SmallVec::from))
     }
 
     pub fn ghosting(&self) -> Ghosting<'_> {

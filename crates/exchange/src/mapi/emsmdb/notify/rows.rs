@@ -1,7 +1,7 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
- * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
+ * SPDX-License-Identifier: AGPL-3.0-only
  */
 
 use super::events::{GroupEvents, RowChange, RowEvent, Targets};
@@ -97,7 +97,7 @@ impl RopContext<'_, '_> {
             exchange,
         } = target;
         let mut rows = self.changed_rows(table, keys).await?;
-        let columns: SmallVec<[PropTag; 32]> =
+        let columns: SmallVec<PropTag, 32> =
             table.columns.iter().map(|tag| PropTag(*tag)).collect();
         let options = table_row_options(table.unicode, self.code_page());
         let mut previous = None;

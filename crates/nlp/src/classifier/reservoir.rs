@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
  * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
  */
@@ -79,6 +79,11 @@ impl<T: Clone + Eq> SampleReservoir<T> {
         if let Some(pos) = class.buffer.iter().position(|x| x == item) {
             class.buffer.swap_remove(pos);
         }
+    }
+
+    pub fn retain_samples(&mut self, mut keep: impl FnMut(&T, bool) -> bool) {
+        self.spam.buffer.retain(|item| keep(item, true));
+        self.ham.buffer.retain(|item| keep(item, false));
     }
 }
 

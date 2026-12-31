@@ -2,6 +2,390 @@
 
 All notable changes to this project will be documented in this file. This project adheres to [Semantic Versioning](http://semver.org/).
 
+## [1.4.0] - 2026-12-28
+
+Upgrade instructions:
+
+- **Add the new permissions to the default roles.** Calendar links need new permissions, which default roles created by an earlier version do not include:
+  - User and group roles: `calendarLinkPublish`.
+  - User, group and administrator roles: `sysCalendarLinkGet`, `sysCalendarLinkQuery`, `sysCalendarLinkCreate`, `sysCalendarLinkUpdate` and `sysCalendarLinkDestroy`.
+
+  Add these permissions manually using the recovery administrator or restart the server once with the environment variable `STALWART_UPDATE_ROLE_PERMISSIONS=true` to add them, then remove the variable. See [Default roles on upgraded servers](https://stalw.art/docs/auth/authorization/permissions#default-roles-on-upgraded-servers) for details.
+- **FoundationDB builds:** the `libfdb_c` backend and its `foundationdb-c` Cargo feature are removed. The native client is the only one.
+
+## Added
+- Calendar links: a calendar can be published as a read-only internet calendar (ICS) at a secret address, for people without an account (#1644). A link shows busy times or event details, never guests; private events show at most their time and secret events are left out. Links are managed with `x:CalendarLink`; administrators can turn them off or limit them in the `Calendar` settings.
+- OpenPGP Web Key Directory (WKD): off by default, enabled with `webKeyDirectory` on the domain and `publish` on each public key. It is served at the `openpgpkey` subdomain and the domain itself; to have automatic DNS publish the record, select the new record type `openPgpKey`. Automatic certificates without their own host names get the name added.
+- Listeners: the new setting `tlsDisableGroups` turns off TLS key exchange groups (all stay enabled by default); turning off `secp384r1` helps devices that cannot repeat their first TLS 1.3 message.
+- Installation script: `--version` installs a specific release, from 1.3.2 on.
+- Autoconfig: with Exchange enabled, the EWS endpoint is listed after IMAP and POP3, so Thunderbird can offer an Exchange account.
+
+## Changed
+- Calendar:
+  - JMAP calendar events follow JMAP for Calendars draft 36, JSCalendar 25 and the conversion draft 33: participants have one `role` and `isOwner`, and `roles` keeps only other roles, such as `attendee`.
+  - `CalendarEvent/set`, `/copy` and `Calendar/set` now refuse invalid values, such as a missing `start`, a bad recurrence rule or a non-IANA `timeZone`, and `CalendarEvent/set` also dates outside `minDateTime` to `maxDateTime`. CalDAV and iCalendar import are unaffected.
+  - An occurrence with a `RECURRENCE-ID` but no series with an `RRULE` or `RDATE` of the same type and `UID` is now an event of its own.
+  - The conversion between iCalendar and JSCalendar changed in details, such as locations and dates without a time.
+- File storage:
+  - JMAP follows JMAP for File Storage draft 23. In `FileNode/query`, `depth` counts from the top level with no default limit, `text` takes no wildcards, backslashes in name and media type patterns are literal, and names sort with `i;ascii-casemap` by default.
+  - `FileNode/set` no longer accepts `onExists: "newest"`, renaming, moving or destroying a folder that still has a `role`, a `role` already in use, names that are not Unicode NFC or unknown or inaccessible `blobId`s (and `parentId`s in a shared account). Case-insensitive name comparison is now Unicode canonical caseless matching.
+  - `replace` never removes a folder with a `role` or anything the same call renames, moves or adds to. If moving a node out of a folder fails in the call that destroys the folder, both are kept; before, `onDestroyRemoveChildren` destroyed the node.
+  - Moving a node out of a shared folder needs `mayRename` on it instead of `mayDelete` on the folder.
+  - `FileNode/copy` now requires `parentId`, which may name another create of the call to copy a tree.
+  - Shared metadata changes update `changed` but not the `ETag` or modification date, and WebDAV `MOVE` within an account and `ACL` no longer change the modification date.
+  - `FileNode/changes` reports more changes to shared folders, and the capability no longer lists `forbiddenNodeNames` (the names are still refused).
+- Cluster: a node without a shared in-memory store logs `cluster.in-memory-store-not-shared` when other nodes use the same database, and a second node can no longer take over a running server's node ID.
+- Dependencies: updated to their latest releases, among them SQLite 3.55.0, jemalloc 5.4.0 and LZ4. Data stored by earlier versions stays readable.
+- HTTP: a request without credentials is now the event `auth.credentials-required`, counted by `stalwart_auth_credentials_required_total`, instead of `auth.failed`. Many clients send their first request this way, so `auth.failed` counts drop and alert thresholds may need adjusting.
+- JMAP:
+  - A request that does not fit in the server's memory budget once parsed is now refused as a whole with 503 and a time to retry; before, single calls failed with `serverUnavailable`.
+  - WebSocket rate and concurrency limits now also count push enable, push disable and invalid messages; a refused `WebSocketPushEnable` leaves push off.
+- Metadata: JMAP Object Metadata follows draft 06, without Binary values. Copies take the shared metadata along only where the user has `maySetMetadata`, also over IMAP and WebDAV; without the right, a `MOVE` into another account therefore loses it. WebDAV properties are always kept.
+- Performance: JMAP changes of many objects and long result references, long IMAP commands and `STATUS`, DKIM signing with several keys, contact conversion over JMAP and large FoundationDB changes are faster. A WebDAV `PROPFIND` of 2,000 files takes 80% or more less time (storage and network not counted).
+- Quota: WebDAV quota properties and IMAP `GETQUOTAROOT` on a shared folder show the owner's storage only to the owner, group members and administrators; others get 403 over WebDAV and no quota root over IMAP.
+- SMTP:
+  - A TLS strategy with `startTls` set to `disable` no longer sends a message unencrypted if DANE, an enforced MTA-STS policy or `REQUIRETLS` demands TLS: `STARTTLS` is used, and delivery fails without it, also for `REQUIRETLS` messages to relays without TLS.
+  - A hook that returns `disconnect: true`, and a milter that answers with a shutdown or connection failure, now close the session at every stage. Hooks that already send `disconnect: true` will start to close sessions.
+  - Inbound sessions are stricter: `REQUIRETLS` needs TLS, `BINARYMIME` needs `BDAT`, and both are refused when chunking is disabled. Also refused are command lines over 12,288 bytes, repeated, invalid, conflicting or disabled `MAIL FROM` and `RCPT TO` parameters, and arguments after `RSET`, `DATA`, `QUIT` or `STARTTLS`. Session settings are evaluated again after `STARTTLS`.
+- Spam filter: a reply in a conversation the recipient has written in is kept out of the Junk folder (`trustReplies`) only if it passes DMARC or was sent by an authenticated user.
+- TLS and DMARC reports: `outboundReportSubmitter` defaults to the report domain instead of the server host name, so TLS reports name `postmaster@` that domain as contact; DSNs always name the server host name in `Reporting-MTA`. Saved settings keep their value.
+- WebDAV: a `PROPFIND` or report with more than 1,000 different properties or 64 KB of unknown property names is now refused, as is any request that expands a long namespace or `xml:lang` far beyond its own size.
+- Exchange:
+  - EWS and ActiveSync out-of-office replies send the text for outside senders to every sender. Saving a reply only for internal senders, or one over the size limit, is refused, and Outlook for Windows shows an error.
+  - A mailbox opened with Outlook for Windows gets an archive folder if it has none, and Outlook's Archive button uses it.
+
+## Fixed
+- Accounts: deleting an account or SCIM user also deletes its data when a database error interrupts the removal of its shares, and a failed recovery keeps the accounts already recovered.
+- ACME: DNS-01 orders no longer fail when the zone origin is the delegated `_acme-challenge` name and the DNS provider does not host the registrable domain.
+- CalDAV and CardDAV:
+  - `COPY` and `MOVE` over an existing calendar, address book or item no longer fail or lose contents in several cases.
+  - `COPY` and `MOVE` are now refused over an event or contact with another UID, and when moving a contact without a UID to an address book that already has it.
+  - `COPY` with `Depth: 0` over an existing calendar or address book now replaces it with an empty one instead of copying the items.
+  - Copies and moves to another account now need room in its disk quota, copying over an item that is in two collections counts toward the item limit, and each account's event notification limit applies to its own notifications.
+  - `calendar-multiget` and `addressbook-multiget` now need the right to read items, which the Exchange permission "Folder visible" does not include.
+  - Also fixed: time zones in time ranges, sync after renames, and renaming a read-only shared address book for oneself.
+- Calendar:
+  - Hidden guest lists (`hideAttendees`) are enforced the same way everywhere. People who do not see all guests can move, overwrite or remove such an event, or a shared calendar holding it, only if they then see no more guests, and their changes keep the others. The recipient limit for scheduling messages now applies to inviting a new delegate.
+  - On such events, people without write rights can now answer, set alarms and add themselves over CalDAV where their rights allow it, and read-only users are notified over JMAP without the guests they do not see.
+  - The rights to answer and invite are checked more strictly, for example when adding someone again to a date they were removed from, and some participant data from people who may only invite is refused.
+  - Only participants with `isOwner` own an event: an organizer only named as such no longer counts as one if another participant is an owner (earlier events: once changed over JMAP). Events whose participants have no address get an owning organizer, so `mayWriteOwn` users can no longer change them, and `maxAttendees` counts them over JMAP.
+  - Refused now: a second event with the same UID (`alreadyExists`, was `invalidProperties`), inconsistent `privacy` or `recurrenceOverrides` changes, invalid default alerts, and events in calendars that do not accept their type.
+  - Free/busy (`Principal/getAvailability`) leaves out declined and delegated events, includes the owner's secret events and shows more events as confirmed. `CalendarEvent/query` with `expandRecurrences` now refuses filter operators.
+  - Change notifications no longer carry the owner's alerts, keywords, color and free/busy status, and Outlook users see and change only their own reminders in a colleague's calendar.
+  - Notifications now also cover guest list, invitation and draft settings, and moves between calendars.
+  - Time zones and dates are handled better: for example, all-day events no longer move, and events keep their end across clock changes.
+  - Updates no longer lose or change values such as nonstandard statuses, alarm triggers, recurrence rules and descriptions. An unknown `privacy` counts as private until set to `null`.
+  - Also fixed: duplicate participants, snoozed all-day alarms, recurring tasks, and events with both `DTEND` and `DURATION`.
+- Calendar and contacts: line breaks and separators in iCalendar and vCard names, and line breaks in media types, are now escaped. Before, they could add lines to the iCalendar or vCard data.
+- Calendar scheduling:
+  - External organizers' updates and cancellations now apply also when the attendee's line has `SCHEDULE-AGENT=NONE` or `CLIENT`, and saving over JMAP keeps `SCHEDULE-AGENT` and `ATTENDEE` lines in place, so answers are no longer sent by mistake or meetings cancelled.
+  - A draft saved by a JMAP client sends no invitations when changed over CalDAV or a phone; once Outlook or an EWS client sends them, it is no longer a draft.
+  - Guests' answers are no longer lost when two arrive at once or cross an organizer update that keeps times and dates, guests invited only to single dates of a series can answer them, and changing one date no longer sends a needless answer or decline.
+  - Invitations are retried after database errors, and time zone changes now reach guests whose times move. With `sendSchedulingMessages`, every change of `sequence` is sent, and destroying an event whose cancellation cannot reach a participant is refused.
+  - `Schedule-Tag` follows RFC 6638, and `If-Schedule-Tag-Match` is now checked on `COPY`, rename and unchanged `PUT`.
+- Cluster: nodes that lose the coordinator connection (FoundationDB, NATS or Redis Cluster) load the changes they missed after reconnecting.
+- Contacts:
+  - Changing a contact over JMAP no longer loses or mixes up address time zones and coordinates, labelled organizations, phone numbers, email addresses, names or their order. Time zone names, organization names and numbers already lost have to be entered again.
+  - Translations are kept and read correctly. Entries of one kind with a `PROP-ID` but no `ALTID` are now separate, so some contacts of other programs show two.
+  - vCard output is more faithful to types, binary data and translations, and `CHARSET` is written only in vCard 2.1 (#3360).
+- E-mail: conversations merged twice at once are no longer reported as deleted or stay split (split ones are joined when a new message links them), and `APPEND` and `Email/import` convert bare LF to CRLF except in binary content.
+- File storage:
+  - Destroying or replacing a folder keeps what another session just renamed or moved. Folders with the same path no longer affect each other: `onExists: "replace"` gets `alreadyExists`, and a folder with two same-named file nodes is not copied until one is renamed.
+  - Copied folders, or those moved to another account, lose their special role, and the metadata of all nodes created in one call counts together against the storage limit.
+- FoundationDB: very large conversations can be merged, and large removals of files, events or contacts with long names are saved.
+- IMAP: `recalculateImapUid` renumbers messages under a new UIDVALIDITY (the account is locked meanwhile), the INBOX part of a folder name is accepted in any case, and `EXPUNGE`, `MOVE` and `COPY` retry more often on concurrent changes.
+- JMAP:
+  - Syncing clients no longer miss new or removed objects, and `/queryChanges` answers `cannotCalculateChanges` or `tooManyChanges` instead of wrong positions.
+  - Calls that fail after saving some changes answer `serverPartialFail`, a failed `EmailSubmission/set` no longer leaves the message queued, `MDN/send` sets `$mdnsent`, and requests complete even if the client disconnects.
+  - `maxObjectsInSet`, `ifFromInState` and mailbox depth, parent and role checks now also apply where they were missing, such as to `Email/import` and copies.
+  - Now refused: duplicate Sieve script names, malformed `header:` properties, and dates that are not valid RFC 3339 with a time zone (such as `+0200`), also in filters.
+  - A result reference to a path that does not exist gives `invalidResultReference` (before, the call ran without ids), and one to a `null` `updatedProperties` returns all properties.
+  - Empty filter conditions now match everything, and expiry dates before 1970 count as expired.
+- JMAP management API: multi-object `x:` calls that fail halfway apply what they changed at once. Filters in `x:ClusterNode/query`, offsets other than 0 or 1 in `x:Log/query` and non-object updates are now refused.
+- MySQL and MariaDB: writes cancelled by conflicts or deadlocks no longer block others. As search store, searches with stop words, short words, `_` or apostrophes find matches, and fields over 64 KB are indexed up to 64 KB instead of holding up the account's queue.
+- Network: on a listener bound to all addresses (`[::]` or `0.0.0.0`), `local_ip` in expressions, inbound throttles and MTA hooks is now the address the client connected to. Rules that compare it with `::` or `0.0.0.0` no longer match, and throttles with the `localIp` key count each address separately.
+- POP3: `AUTH` without a mechanism, sent by some versions of Outlook, no longer counts as a scan attempt that could block the client's IP address.
+- PostgreSQL: a text search with a common word such as "this" next to other words finds the messages with the other words, instead of nothing.
+- RocksDB: creating or copying items with metadata or Outlook properties is no longer refused when two get the same id at once.
+- Search: conditions in an OR or NOT that follow a nested group with a mailbox or keyword are no longer combined with AND.
+- Sieve:
+  - A multi-line `reject` or `ereject` reason is sent as a multi-line SMTP reply. A reply code at its start is used only if it starts with 4 or 5 (otherwise the reply is `503 5.5.3`).
+  - `add_header` always adds one valid header, or nothing for an invalid name.
+  - `redirect` works again for messages sent by the server or another account's script, such as vacation replies, bounces and reports, which were refused and filed into the Inbox when their From address was in the account's domain. A contact form message redirected without keeping a copy is no longer lost.
+- SMTP:
+  - Outbound delivery and the Delivery Test now verify the TLS handshake signature of servers checked with DANE; before, a server on the network path could present the certificate of the real one without its private key. Servers whose certificate cannot be used for this check, such as X.509 v1 or 1024-bit RSA, are no longer accepted (Reported by 11eggflower).
+  - The Delivery Test accepts DANE-TA records, respects a TLS strategy that disables DANE, and no longer shows success despite a TLSA mismatch.
+  - Only a line with a single dot ends a message, no longer a dot followed by several CR and a LF; leading dots are escaped and unescaped correctly, and an empty message is refused at once.
+  - Outbound delivery counts any 2xx reply after the message data as delivered (only 250 did, so others caused duplicates) and redacts relay credentials in `delivery.raw-output` events.
+  - `ORCPT` is now relayed (not for aliases, rewritten addresses and mailing lists), `ORCPT=utf-8;` is accepted and shown with type `utf-8` in bounces and Sieve, and an unrequested `NOTIFY` is no longer added.
+  - A recipient lost to a failed milter connection is reported as failed, no longer as queued, when submitted over JMAP or Exchange, hooks that change only headers or recipients keep the body set by an earlier milter, and an empty replacement body empties the message.
+  - `BDAT` now refuses numbers that are too large and `DATA` or `RCPT TO` after it, a malformed command ends the transaction, and a message of exactly the maximum size is accepted.
+  - When the sender must match the account, address changes apply to open sessions at the next `MAIL FROM`, and the old main address is refused at once after a domain rename.
+  - LMTP: every accepted recipient gets its reply, also when a filter discarded a recipient or `BDAT LAST` is refused.
+- Spam filter: a newly trained model is always saved with a file system blob store, marking a message again replaces its earlier training label, and tags built from message values are written to `X-Spam-Result` without control characters and limited to 900 bytes.
+- Storage: with a file system blob store, write errors are reported, failed writes leave no partial files, and replacing a blob owned by another user works.
+- Tenants: changes to an account's mail, calendars, contacts or files by somebody outside its tenant now count toward the tenant's disk quota.
+- TLS: SMTP, LMTP, IMAP, POP3 and ManageSieve connections now end with `close_notify`; before, strict clients reported them as cut off.
+- TLS reports: failed handshakes are reported as `validation-failure`, and expired certificates and host name mismatches with their own types. Reports sent by mail are no longer blocked by the TLS problem they report: after a TLS error their next attempt is unencrypted unless `startTls` is `require`.
+- WebDAV:
+  - Locks are stricter: a token works only for its creator (group members may need more locks), `ACL` follows locks, `Depth: 0` locks protect a collection's item list, and a malformed `If` header is refused.
+  - `LOCK` without `Depth` now covers a folder's whole contents and is refused if an item has a conflicting lock. With a body it always asks for a new lock; without one it only renews and needs a token, and renewing or removing needs a URL the lock covers.
+  - `COPY` and `MOVE` no longer delete an existing folder before the new one is written, and quota now covers complete folders, but only what is copied or added.
+  - When a large move, copy or removal fails halfway, the move is not repeated (which could delete the moved part), moves to another account copy everything before deleting, and clients see what was stored.
+  - A calendar or address book moved over another of the same account keeps its id and sharing and replaces it as the default.
+  - Sync clients now do a full sync after a collection is recreated or a folder replaced, and see overwritten items as removed.
+  - A `PROPPATCH` without changes now needs the same rights as one with changes, files returned by a failed `PUT` are sandboxed, and characters that XML does not allow no longer make responses unreadable.
+  - The values of headers such as `Depth` and `Overwrite` are read in upper or lower case (before, `Overwrite: f` allowed replacing the target), and `nresults` and `sync-level` with white space are no longer ignored.
+- Exchange:
+  - A calendar shared with "edit all, delete none" no longer lets the other user delete whole events (removing a single date still counts as an edit); calendars shared this way before show "delete own" until the owner sets them to "none" again.
+  - Outlook for Windows: fixes for embedded pictures and forwarding without cached mode, items created in shared folders, meeting details, folder order and Room Finder.
+  - EWS searches of the mailbox root and similar folders return an empty result instead of an error, and a top-level "Archive" folder serves as the archive folder.
+  - Mail sent on behalf of a group or another address uses the `From` address as envelope sender, so it is DKIM-signed for that domain and bounces go there.
+  - `maxAttendees` also applies to changes by ActiveSync and Outlook (MAPI) to the user's own meetings; larger ones cannot gain attendees. Received meetings and new Outlook events have no limit.
+  - Event copies keep the hidden guest list, draft state and RSVP settings, and owners stay owners when Outlook or a phone changes their attendance type.
+  - EWS: reminder times from Apple Reminders are stored (#3362), note edits from eM Client are saved, and tasks, contacts and calendar items report their size and times.
+  - New Outlook for Mac no longer reports every new message as an outdated draft or keeps requesting the oldest draft.
+  - EWS: a draft saved, read or flagged while it is being saved is no longer reported as missing, and flag and category changes are kept.
+  - The search box of Outlook for Windows shows results in cached mode instead of an error; in online mode the error can still appear, as with Exchange.
+
+## [1.3.2] - 2026-12-21
+
+## Added
+- Calendar scheduling: attendees can propose a new time for a meeting (iTIP `COUNTER`). The organizer receives the proposal by mail, which records only the attendee's answer, and accepts it by changing the event.
+- Exchange:
+  - Outlook, EWS clients and ActiveSync 16.1 devices can propose a new meeting time, and organizers see the proposal in their Inbox.
+  - Files on calendar items and tasks can be added, read and removed over EWS, MAPI (Outlook desktop) and ActiveSync, and are stored as iCalendar attachments.
+  - Recurring events with RDATE dates show every occurrence in Outlook, EWS clients and ActiveSync devices, and edits to them are saved on the same event.
+  - EWS clients such as Outlook for Mac can save and send replies and forwards, and the original message is marked as answered or forwarded.
+  - EWS scheduled send (such as Outlook for Mac's Schedule Send), mail tips for automatic replies and unknown recipients, and MarkAsJunk updates to the blocked and safe sender lists.
+  - EWS and ActiveSync send read receipts, and EWS also sends "deleted" receipts, following the same consent rules as Outlook (MAPI).
+  - A JSON API on the ActiveSync endpoint lists a user's ActiveSync devices, requests a remote wipe and removes devices, using the same tokens as the web admin. Users manage their own devices; cancelling a pending wipe or removing a wiped device needs `sysAccountUpdate`.
+
+## Changed
+- Calendar scheduling:
+  - A note an attendee adds when answering an invitation (iCalendar `COMMENT`) is sent to the organizer in the iTIP REPLY and shown in the response e-mail.
+  - A local user who answers a forwarded invitation from their own account is added to the organizer's event, unless they decline. Answers from uninvited outside addresses are still refused.
+- Exchange:
+  - Working hours are shared with JMAP, CalDAV and the web admin: Outlook and EWS free/busy show them, and working hours saved in Outlook or by EWS clients in the default calendar update them.
+  - Meetings: notes typed when answering through EWS or ActiveSync 16.x reach the organizer, invitations forwarded from ActiveSync devices and Outlook (MAPI) can be accepted by the new recipient, and EWS meeting requests for recurring meetings include the series fields.
+  - Contacts keep more fields when edited through EWS, ActiveSync or Outlook (additional IM and web addresses, phonetic names, nickname, companies, gender, office location and identifiers), and an Outlook save keeps the contact, event and task fields that Outlook does not show.
+  - The address book and EWS `ResolveNames` sort names ignoring case and accents, and `ResolveNames` searches every address book of the mailbox.
+  - Room finder data in the address book, EWS `FindPeople` and `ResolveNames` matches Exchange.
+  - A message sent to an unknown local recipient is delivered to the other recipients and the sender gets a non-delivery report, instead of the whole send failing.
+  - Outlook shows HTML task descriptions and the RTF view of HTML bodies with their formatting, lists unsorted folder views newest first, and shows the signature of S/MIME messages read over EWS.
+  - Outlook for Mac compatibility: EWS and Autodiscover report Exchange 2016 CU23, which enables Schedule Send, and draft edits, sending, contact reads, free/busy lookups and streaming subscription errors are handled as on Exchange.
+  - EWS serves WSDL and schema files merged from the published protocol schemas, leaves out requested fields, mail tips and configuration properties it does not know, and answers unknown operations with `ErrorInvalidOperation` instead of a SOAP fault.
+  - The default maximum request size is 64 MiB (was 50 MiB), and larger EWS requests are refused with HTTP 413 before their body is read.
+  - EWS recipients and senders with a blank display name are written as a bare address.
+  - EWS returns item `EffectiveRights`, so Outlook for Mac enables Edit and Delete on contacts.
+  - Outlook for Windows downloads a colleague's shared calendar for offline use.
+  - EWS clients cannot forward a mail that has attachments.
+  - MAPI keeps the read and flag state of mails moved or copied in Outlook for Windows.
+  - MAPI saves edits to existing sticky notes made in Outlook for Windows.
+- E-mail: `Email.maxHeaderSize` is limited to 1 MiB; larger values count as 1 MiB and log a warning.
+- JMAP:
+  - Calendar shares report `mayReadFreeBusy` and `mayWriteAll` when the access they grant already allows it, such as shares made over EWS and resource delegates.
+  - Files created or replaced over JMAP cannot exceed `FileStorage.maxSize`, as over WebDAV, and uploads that declare more than `maxUploadSize` are refused before their body is read.
+- OAuth: dynamically registered clients that ask for full access must sign in through the browser (authorization code) instead of the device authorization grant.
+
+## Fixed
+- Authorization: app passwords and API keys created or changed for another account are checked against the permissions of that account.
+- CalDAV: read-only sharees of a calendar can set their own name, sort order and time zone for it, so Apple Calendar offers rename and reorder.
+- Calendar scheduling:
+  - A delegate who already holds the organizer's invitation accepts the delegator's forwarded REQUEST and records the delegation (RFC 5546 3.2.2.3).
+  - `SCHEDULE-FORCE-SEND` is never stored, so a later edit cannot send an unwanted reply, and `SCHEDULE-FORCE-SEND=REQUEST` resends the invitation even when nothing changed (RFC 6638 7.2).
+  - Attendees whose organizer asked for no reply (`RSVP=FALSE`) send no automatic REPLY.
+  - A user invited together with one of their groups always answers as their own address, instead of failing at random or answering as the group.
+  - An answer, counter proposal or cancellation for one date of a series kept in UTC applies to that date when the message names it in another time zone, instead of adding an extra one.
+  - The same applies to all-day series and series without a time zone, which are matched by the date and time the sender sees, and an update for one date is stored with its `RECURRENCE-ID` in the form of the series.
+  - When the organizer changes one date of a series, the attendee's reminders for the series also apply to that date.
+  - The event size limit also applies while an update to a series is being merged.
+- Calendar and contact parser: stricter handling of unknown parameters and control characters.
+- Encryption at rest: a rejected `x:AccountSettings/set` update no longer applies part of the change.
+- JMAP:
+  - Contacts and calendar events are converted in linear time, and `ContactCard/parse` and `CalendarEvent/parse` return files over `maxSizeRequest` in `notParsable`.
+  - The id and `recurrenceId` of a changed calendar occurrence follow the time zone of its series, also when the stored `RECURRENCE-ID` names another one or is in UTC.
+  - `/set` and `Blob/upload` calls over `maxObjectsInSet` are refused before their creation references are resolved, which are now ordered in linear time.
+  - `Principal/getAvailability` returns `forbidden` instead of an empty list when the caller may not see the principal's free/busy.
+- Sieve:
+  - The output of variable modifiers such as `:replace` is limited to the maximum variable size.
+  - `notify` counts against the outgoing message limit, and a `mailto:` notification accepts at most 16 recipients.
+- SMTP:
+  - Messages sent over JMAP, EWS, ActiveSync or MAPI that the spam filter, a milter, an MTA hook or the DATA stage script discards are accepted like over SMTP, instead of being reported as failed.
+  - Outgoing TLS reports always include a valid `contact-info` address, `postmaster@` the report submitter unless `contactInfo` is set, and leave out fields without a value instead of writing `null`.
+  - DKIM2 verification checks `mf=` and `rt=` against the envelope exactly as received, so forwarded, aliased and mailing list mail no longer fails or has its DKIM2 chain restarted.
+- Spam filter:
+  - `enableSpamFilter` also applies to authenticated sessions, ClassifySpam reports unscored tags as scored, and `RCVD_VIA_SMTP_AUTH` is set for authenticated hops, which changes some inbound scores.
+  - Links rewritten by a service in the `url-rewriters` list, such as Microsoft Defender Safe Links, are checked for `PHISHING` by their original destination. Existing installations need a rule set update.
+- Exchange:
+  - New Outlook for Mac syncs, receives new mail and changes through EWS streaming, and shows message subjects and previews. Messages it had already cached stay blank until its cache is rebuilt.
+  - Outlook for Mac: meeting requests list their attendees, meeting updates reach every attendee, and notes can be saved, moved, filed by rules and emptied before the Notes folder exists.
+  - Cached-mode Outlook shows calendar events, contacts and tasks changed elsewhere right away, including those in group and shared mailboxes.
+  - Outlook (MAPI): moving messages between user and group mailboxes, "Send Update" for meetings sent from other clients, non-ASCII text in saved messages, changes inside attached messages and the read or unread state of a message moved right after marking it now work correctly.
+  - Outlook (MAPI): updates and answers for one occurrence of a series name the right date, so other calendar programs match it, and a reminder changed or switched off for one occurrence is saved.
+  - Forwarded meetings and invitations (ActiveSync, Outlook MAPI) leave out the forwarding user's own answer note, categories, color, busy status, reminder, files and guest details, and define every time zone they name.
+  - Outlook (MAPI): events, tasks and contacts in a colleague's shared folder can be changed, moved and deleted right after they are created, and deleted ones go to the user's own Deleted Items.
+  - Event and task descriptions edited in Outlook are saved or cleared, and HTML-only descriptions gain a plain-text version for CalDAV and JMAP clients.
+  - Rules: the "my name is in the Cc box" condition, replies with a message template and the junk e-mail sender lists behave as on Exchange, and messages sent with automatic replies suppressed get no template reply.
+  - Tasks: date-only tasks show on the right day in every time zone, and recurring tasks that start off their pattern begin on the first pattern day.
+  - Meeting responses sent through EWS or ActiveSync reach the organizer even when no reply was requested, and a declined occurrence disappears from ActiveSync devices.
+  - ActiveSync: contact edits keep the file-as name, phone numbers without a type are shown, events in group calendars can be edited, and devices are no longer woken by their own changes.
+  - Custom default calendar and address book names are shown, clearing a contact's department removes it, and users without folder access can be added as delegates.
+
+## [1.3.1] - 2026-12-16
+
+## Added
+- Exchange: EWS `GetUserConfiguration` serves `OWA.OtherMailbox` with the user's group mailboxes, so EWS clients such as Parula offer them.
+
+## Changed
+- Calendar: the default `maxAttendees` is 100 (was 20). Deployments that set it explicitly keep their value.
+- Tenants: creating or moving a tenant- or account-owned object with a `File` or `EnvironmentVariable` secret now fails with a description that says why, instead of a bare `validationFailed`.
+
+## Fixed
+- Calendar:
+  - An organizer's iMIP update replaces the attendee's HTML description (`STYLED-DESCRIPTION`), or removes it when the update has none, so JMAP and Exchange clients no longer show the old one.
+  - RSVP links in invitations sent before 1.3.0 (`/calendar/rsvp`) work again until they expire (`httpRsvpLinkExpiry`, 90 days by default) and open the new RSVP page. Support for these links will be removed in a later release.
+  - iMIP: a `text/calendar` part without the `method` Content-Type parameter is processed when its body has a `METHOD` property, so replies from Apple Calendar update the organizer's event.
+  - A sharee who sees an event with `hideAttendees` restricted can no longer move it, within the owner's account, to a calendar where they would see every attendee (CalDAV MOVE, JMAP `calendarIds`, EWS and MAPI moves) (Reported by v380).
+- CalDAV:
+  - Principals list every address of the account (aliases and domain aliases) and the principal URL in `calendar-user-address-set`, answer `CS:email-address-set`, and omit 404 properties under `Prefer: return=minimal`, as Apple Calendar expects.
+  - `PUT` enforces the advertised `max-attendees-per-instance` (calendar `maxAttendees`) with a 403, as JMAP already did; it was not checked. Over CalDAV and JMAP, an event already above the limit stays editable as long as an update does not add attendees beyond its current count. Refusals for the iTIP recipient limit also answer 403 instead of 412.
+- Contacts: a name or description a group member gives one of the group's address books (JMAP, CardDAV, EWS) is also stored as the group's own, so Exchange clients show it instead of "Contacts" or "Address Book", as for group calendars. Existing group address books pick up their name the next time a member renames them.
+- Docker: the Debian and Alpine runtime images apply the distribution's pending security updates at build time, so they no longer ship the base image's outdated packages (glibc CVE-2026-136270 in 1.3.0). The published images are scanned daily with Trivy.
+- Domains: turning off `enable` on a domain now stops it from accepting mail and its accounts from signing in with its addresses, as if the server did not host it; the setting was ignored.
+- Exchange:
+  - Calendar and task HTML bodies are now filtered like mail HTML before they reach EWS, MAPI and ActiveSync clients, so HTML in an external organizer's invitation is no longer passed through as received.
+  - MAPI change notifications no longer skip a calendar event or task whose id matches the id of a calendar, so cached-mode Outlook syncs new events created over JMAP, CalDAV or EWS instead of missing them until the next change in that folder.
+  - EWS CreateItem with MimeContent applies `ToRecipients`, `CcRecipients` and `BccRecipients` per type as Exchange does, so the To and Cc recipients in the MIME are no longer dropped when Thunderbird sends the Bcc as an element.
+  - ActiveSync Sync answers status 12 (folder hierarchy changed) before any of the requested folders is synced, so a client that repeats a Sync answered with 12 no longer makes the server reload the same messages from the blob store on every attempt.
+  - EWS GetFolder of the distinguished `archive` folder creates the Archive folder when the account has none, as Exchange does, so the new Outlook for Mac no longer stops after its first folder lookup.
+- FreeBSD: the release binary bundles RocksDB instead of linking `librocksdb.so` from the `latest` pkg repo, so it runs on hosts using the `quarterly` repo or without the `rocksdb` package.
+- HTTP: the trace-level `http.request-body` event redacts the `Authorization`, `Proxy-Authorization` and `Cookie` headers (keeping the auth scheme), so trace logs no longer contain passwords, bearer tokens or session cookies (security hardening).
+- Login page: a sign-in already in progress or redirecting can no longer be submitted a second time (TOTP auto-submit followed by a click or Enter sent two `POST /api/auth`, breaking OIDC brokers with `already_logged_in`).
+- MySQL: counter updates no longer fail with `ERROR 1264 Out of range value for column 'v'` when a counter result is negative, which blocked every queued message once a queue quota counter had drifted below zero.
+- vCard: 4.0 dates and times in ISO 8601 extended form (`BDAY:1980-04-15`, `1980-04-15T10:30:00Z`) keep the day and time; they were stored as `1980-04`. Values that cannot be read in full are kept as text instead of being shortened.
+- Search: low-confidence language detections no longer decide the language a document is stemmed with; `defaultLanguage` is used instead, so identical words in related messages are indexed alike.
+- Sieve: user scripts' `:regex` tests, flag actions and regex compilation count against the script's scan limit, and user scripts can no longer use look-around, back-references or atomic groups in `:regex`, which could take time quadratic in the message size (Reported by v380).
+- SMTP:
+  - Outbound delivery verifies the MX certificate against WebPKI for domains with an enforced MTA-STS policy whose MX publishes only unusable DNSSEC TLSA records; it was not verified at all.
+  - DMARC failure and aggregate reports are sent to at most the first five `ruf` or `rua` addresses of a record.
+  - Unauthenticated mail without a From header and without a DMARC author domain is rejected, like mail whose From has no valid address (Reported by v380).
+  - Header parsing memory is bounded by mail-parser 1.0.6's header limits, and messages that reach them are rejected (Reported by v380).
+- Tenants:
+  - Tenant administrators no longer see principals, free/busy or working hours of other tenants through WebDAV principal `PROPFIND`, JMAP `Principal/getAvailability`, CalDAV free/busy requests and EWS `GetUserAvailability`; addresses of other tenants answer like unknown ones (Reported by Dartagnan Ossama).
+  - Moving an account to another tenant removes the shares it gave to or received from accounts outside its new tenant; they kept working across tenants. Shares left over from earlier moves must be removed by the owner.
+
+## [1.3.0] - 2026-12-14
+
+Upgrade instructions:
+
+- **Add the new permissions to the default roles.** Booking pages, meeting polls and video providers need new permissions, which default roles created by an earlier version do not include. Restart the server once with `STALWART_UPDATE_ROLE_PERMISSIONS=true` to add them, then remove the variable.
+- **Upgrade the WebUI to version 2.3.0**, which is required to manage booking pages, polls and video providers.
+- **RSVP links** in invitations sent by earlier versions (`/calendar/rsvp`) no longer work.
+
+## Added
+- Booking pages:
+  - Public scheduling pages for one-on-one, collective, round-robin, group and resource bookings, with schedules, notice and buffer rules, daily caps, questions, guests, email verification, approval, reminders and self-service reschedule and cancel links.
+  - Page templates assigned to accounts, co-hosts, and booking management by calendar delegates.
+  - JMAP objects `x:BookingProfile`, `x:BookingPage`, `x:Booking` and the computed `x:BookingSlot` for querying offered times.
+- Meeting polls: date and availability polls with public voting pages, comments, reminders and manual or automatic finalising into a calendar event that invites the participants (`x:Poll`, `x:PollResponse`).
+- Video meetings: Zoom, BigBlueButton, Jitsi, Galène, MiroTalk, OpenVidu and URL template providers create rooms for bookings and polls, with separate host and guest links. Providers can be server-wide or per tenant.
+- Public booking, poll and RSVP pages follow the branding, are translated into 37 languages and are protected by rate limits and a proof-of-work challenge.
+- Tenants: the `tenantTrustedDestinations` system setting lists the private addresses, networks and host names that tenant-owned DNS servers, ACME providers, OpenID Connect directories, video providers and branding images may connect to.
+- LDAP: Active Directory `proxyAddresses` values with an `smtp:` prefix (any case) are read as addresses, so they can be used as email aliases.
+- Exchange: EWS serves contact photos as `IsContactPhoto` attachments (GetItem, GetAttachment) and sets or removes them with CreateAttachment and DeleteAttachment, so Apple Contacts can show them.
+
+## Changed
+- OpenID Connect: the `trustedProvider` directory setting is removed. List the issuer's host name or address in `tenantTrustedDestinations` instead.
+- Calendar: RSVP links use `/rsvp#i=...` and the `httpRsvpUrl` setting is removed. `book`, `poll`, `video` and `rsvp` are reserved application path prefixes.
+- Sign-in page: a language picker on the first step, and a `lang` URL parameter that overrides `ui_locales`.
+- ACME: new certificate keys use ECDSA P-384 instead of P-256, as Let's Encrypt now recommends.
+
+## Fixed
+- Authorization: changing the default role ids and reloading settings applies the new roles to accounts with cached sessions at once.
+- Calendar:
+  - A JSCalendar `sentBy` address converts to and from a `mailto:` SENT-BY URI.
+  - A cancelled instance of a recurring event keeps its duration and participants on the attendee's copy.
+  - An RSVP link only updates the attendee's copy organized by the link's organizer, not another event with the same UID.
+  - A JSCalendar description with `descriptionContentType` `text/plain` is stored as `DESCRIPTION`, and any other type adds a derived plain-text `DESCRIPTION` next to `STYLED-DESCRIPTION`, so invitations, CalDAV clients and Exchange show it (participant descriptions too).
+- DNSSEC: signed RRsets whose RDATA names contain uppercase letters, such as mixed-case MX host names, are put in canonical order before validation and no longer fail with "DNSSEC validation failed".
+- Exchange:
+  - EWS `InternetMessageHeaders` decodes RFC 2047 encoded-words in address headers and Subject, so Apple Mail no longer shows raw `=?UTF-8?...?=` sender names.
+  - The address book returns each mailbox's home database, so Outlook opens a room or equipment calendar for its delegates instead of showing only free/busy.
+  - HTML bodies of calendar items and tasks written over EWS, MAPI or ActiveSync are kept as HTML (`STYLED-DESCRIPTION` with a derived plain text) instead of being flattened, and are served back as HTML. Outlook shows task bodies as plain text.
+  - EWS calendar and task times without a UTC offset are read in the item's time zone, then the `TimeZoneContext`, then UTC, instead of being refused (Evolution can create events).
+  - ActiveSync 16.x sends `InstanceId` in calendar exceptions and Sync responses as a Compact DateTime, so Nine no longer loops on calendar sync.
+  - Moving mail, events or contacts out of a shared folder over MAPI or EWS requires read access to the source, and the Outlook Junk E-mail rule only changes the blocked and safe sender lists when the app password or API key has those permissions (Reported by v380).
+- HTTP:
+  - Cross-origin or non-JSON sign-in requests and client secrets sent by cross-origin browser requests are refused without counting as failed logins, so a web page can no longer get its visitors' IP addresses banned.
+  - Over-long request lines and headers (414 and 431) no longer count toward the scan ban.
+  - WebUI and other application pages send `X-Frame-Options: DENY` and `frame-ancestors 'none'` to prevent clickjacking.
+- IMAP: shared mailboxes no longer carry special-use attributes (`\Sent`, `\Trash`...) in `LIST` or `/private/specialuse`, so clients such as Samsung Mail no longer pick another account's Sent or Trash folder.
+- JMAP:
+  - `EmailSubmission` `smtpReply` is an SMTP reply string (`250 2.1.5 OK`), with a synthetic reply for non-SMTP outcomes.
+  - A WebSocket opened with an OAuth access token is closed when the token expires.
+  - EventSource, WebSocket and push subscription notifications only cover data types the app password or API key may read.
+  - A WebSocket is closed when the account's group memberships or permissions change, so a removed member stops receiving the group's push notifications.
+  - `ParticipantIdentity/get` and `/changes` honour `accountId`, so resource delegates and other users holding `schedulingReply` see the account owner's identities and can RSVP for them.
+- Sharing: a mailbox sharee can no longer grant rights it does not hold itself, over JMAP `Mailbox/set` or IMAP `SETACL`.
+- Sieve: `is_intersect`, `:matches` wildcards and case-insensitive `:contains` no longer take time quadratic in the message size; glob backtracking counts against the script's scan limit (Reported by v380).
+- SMTP:
+  - The DELIVERBY and FUTURERELEASE expiry is no longer reset to the schedule default after a temporary failure.
+  - DMARC uses the author domain a mail client shows: a control character in a `From` address makes it invalid, a comment or folded line inside the domain no longer cuts it short, and unauthenticated messages whose `From` gives no valid author domain are rejected.
+- Spam filter: text under an element with `font-size:0` (as in MJML templates) is visible again when a descendant sets a size, so the AI classifier no longer skips such mail as having no content.
+- TLS: a certificate reload that cannot read the registry keeps the loaded certificates instead of falling back to the self-signed one until restart.
+- WebDAV (Reported by v380):
+  - COPY of a whole calendar and MOVE of an event into another account apply the hidden attendees view, as a single event COPY already did.
+  - An ACL grant naming a principal by account id (`/dav/pal/_<id>/`) is refused unless the caller may already see that principal or it already holds a grant.
+  - The `acl-principal-prop-set` REPORT requires the collection's PROPFIND permission.
+  - A PUT that fails with 412 only returns the stored resource for `Prefer: return=representation` when the caller may read it.
+
+## [1.2.4] - 2026-12-07
+
+Upgrade instructions:
+
+- **Add the new permissions to the default roles.** Branding and messaging gateways need new permissions, which default roles created by an earlier version do not include:
+  - Administrator role: `sysBrandingGet`, `sysBrandingUpdate` and `sysMessagingGateway*`.
+
+  Add these permissions manually using the recovery administrator or restart the server once with the environment variable `STALWART_UPDATE_ROLE_PERMISSIONS=true` to add them, then remove the variable. See [Default roles on upgraded servers](https://stalw.art/docs/auth/authorization/permissions#default-roles-on-upgraded-servers) for details.
+- **Upgrade the WebUI to version 2.2.0**, which is required for the branding settings.
+
+## Added
+- Branding: 
+  - Server, tenant and domain branding for the login, consent, device and RSVP pages and for calendar invitation and alarm emails. 
+  - SVG and WebP logos are converted to PNG for emails. A brand without a usable image shows its display name instead.
+- Alerts: 
+  - Each metric alert has one notification channel: email, SMS, WhatsApp, Telegram, Matrix, Slack, webhook (Slack, Discord, Microsoft Teams, Google Chat or JSON, optionally HMAC-signed), ntfy, Gotify or PagerDuty.
+  - Messaging gateways for Twilio (SMS and WhatsApp templates), generic HTTP SMS, Telegram bots, Matrix, the WhatsApp Cloud API and Slack apps, each with an optional rate limit.
+- Configuration migrations run once at startup, tracked by a configuration version and guarded by a cluster lock.
+- Exchange: Apple Notes on macOS can create and edit notes over EWS.
+- Sieve: trusted functions `is_local_account`, `account_id` and `has_permission`, so an RCPT-stage script can refuse accounts without the `emailReceive` permission.
+
+## Changed
+- Groupware: folder names, UIDs and DAV resource names are kept unique with database claim keys instead of in-memory locks.
+- Branding: the `logo` settings of tenants, domains and the Enterprise settings move to their branding settings, and existing logos are migrated on first start.
+- Calendar: the `emailTemplate`, alarm `template` and `httpRsvpTemplate` overrides are removed. Emails and the RSVP page use the built-in templates with the configured branding.
+- Alerts: the `emailAlert` property is renamed `channel`. Existing email alerts keep working as the email channel, but JSON using the old name must be updated.
+- Exchange: ActiveSync devices see the Junk folder as "Junk Email", whatever its name on the server, so iOS Mail uses it as its spam folder.
+
+## Fixed
+- Exchange:
+  - One-off appointments added from ActiveSync devices that send their time zone as rules keep their named time zone instead of UTC.
+  - Mail sent with a From that holds only the account's own address gets the account's display name.
+  - Outlook for Mac can mark read, move and delete mail over EWS: an UpdateItem that also sets Importance or Sensitivity is no longer refused.
+- Calendar:
+  - Invitation, RSVP and alarm emails describe only the first recurrence rule and list each valid recurrence time, day, month and position once, so rules with many repeated or out-of-range values can no longer exhaust memory or flood the queue.
+  - Participant identities for addresses the account no longer owns are removed, so events organized after an address change send invitations again.
+- IMAP: pipelined FETCH responses to Apple Mail are returned in request order, so attachment downloads on iOS no longer fail.
+- JMAP:
+  - Uploads to an account the user does not own return 403 with a hint to upload to their own account, and unknown accounts return 404, instead of a generic 400.
+  - ShareNotification `name` holds the shared object's name, a requested `name` is no longer null, and the default properties list it once.
+- MTA:
+  - The live delivery test no longer connects to loopback addresses, and both it and the queue also refuse IPv4-mapped loopback and unspecified addresses (Reported by Vinay Sharma).
+  - Inbound DMARC, TLS and ARF report analysis bounds report parts, index words, ARF entries, zip directories and logged values, and runs off the async runtime, so crafted reports can no longer exhaust memory or stall SMTP sessions (Reported by helixnebulatech).
+- Search: new Elasticsearch indexes skip `From`, `To` and `Subject` values too long for a keyword term instead of rejecting the whole message.
+- WebUI: archived item fields set by the server are shown read-only, so users without the Impersonate permission can restore their archived items again.
+
 ## [1.2.3] - 2026-12-03
 
 ## Added

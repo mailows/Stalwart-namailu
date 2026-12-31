@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
  * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
  */
@@ -355,6 +355,11 @@ impl NextHop<'_> {
     }
 
     #[inline(always)]
+    pub fn allows_ip(&self, ip: &IpAddr) -> bool {
+        self.allow_loopback() || !is_local_ip(ip)
+    }
+
+    #[inline(always)]
     fn relay_auth(&self) -> Option<&RelayAuth> {
         match self {
             NextHop::MX { .. } => None,
@@ -457,3 +462,13 @@ impl DeliveryResult {
         DeliveryResult::Account { status, rcpt_idx }
     }
 }
+
+fn is_local_ip(ip: &IpAddr) -> bool {
+    let ip = ip.to_canonical();
+    ip.is_loopback() || ip.is_unspecified()
+}
+
+#[cfg(all(test, stalwart_tests))]
+#[rustfmt::skip]
+#[path = "../../../../../stalwart-tests/unit/smtp/src/outbound/tests.rs"]
+mod tests;

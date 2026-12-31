@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
  * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
  */
@@ -203,7 +203,7 @@ pub fn analyze_from(ctx: &mut SpamFilterContext<'_>) {
                 .as_bytes()
                 .iter()
                 .position(|&b| b == b'<')
-                .and_then(|v| from_raw_utf8.as_bytes().get(v - 1))
+                .and_then(|v| from_raw_utf8.as_bytes().get(v.checked_sub(1)?))
                 .is_none_or(|v| !v.is_ascii_whitespace())
         {
             ctx.result.add_tag("NO_SPACE_IN_FROM");

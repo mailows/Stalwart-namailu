@@ -1,7 +1,7 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
- * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
+ * SPDX-License-Identifier: AGPL-3.0-only
  */
 
 use super::{IMPLEMENTED_COMMANDS, SUPPORTED_VERSIONS};
@@ -29,7 +29,7 @@ use hyper::{
 };
 use std::{
     fmt::Debug,
-    io::Write,
+    io::{self, Write},
     pin::Pin,
     task::{Context, Poll},
     vec,
@@ -392,12 +392,12 @@ struct PartsBody(vec::IntoIter<Bytes>);
 
 impl Body for PartsBody {
     type Data = Bytes;
-    type Error = hyper::Error;
+    type Error = io::Error;
 
     fn poll_frame(
         mut self: Pin<&mut Self>,
         _: &mut Context<'_>,
-    ) -> Poll<Option<Result<Frame<Bytes>, hyper::Error>>> {
+    ) -> Poll<Option<Result<Frame<Bytes>, io::Error>>> {
         Poll::Ready(self.0.next().map(|part| Ok(Frame::data(part))))
     }
 

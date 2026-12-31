@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
  * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
  */
@@ -10,6 +10,7 @@ use siphasher::sip128::{Hasher128, SipHasher13};
 use std::{
     hash::{BuildHasher, Hash, Hasher},
     sync::atomic::{AtomicU64, Ordering},
+    time::Instant,
 };
 use store::rand;
 use utils::cache::{Cache, CacheItemWeight, TtlClock};
@@ -60,6 +61,12 @@ impl HttpAuthEntries {
     #[inline]
     pub fn get(&self, token: &str) -> Option<HttpAuthCache> {
         self.entries.get(&self.key(token))
+    }
+
+    pub fn expiry(&self, token: &str) -> Option<Instant> {
+        self.get(token)
+            .filter(|entry| self.is_live(entry))
+            .and_then(|entry| self.clock.instant(entry.expires))
     }
 
     #[inline]

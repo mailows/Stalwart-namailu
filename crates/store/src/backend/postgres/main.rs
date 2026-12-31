@@ -1,19 +1,22 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
  * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
  */
 
 use super::{PostgresStore, into_error};
 use crate::{
-    backend::postgres::{
-        PsqlSearchField,
-        connect::PgConnect,
-        into_pool_error,
-        pool::{PgManager, PgObject, PgPool},
-        search::{PG_FALLBACK_LANG, PG_LANGS, PG_UNSTEMMED_LANG},
-        sql::SqlStatements,
-        tls::MakeRustlsConnect,
+    backend::{
+        postgres::{
+            PsqlSearchField,
+            connect::PgConnect,
+            into_pool_error,
+            pool::{PgManager, PgObject, PgPool},
+            search::{PG_FALLBACK_LANG, PG_LANGS, PG_UNSTEMMED_LANG},
+            sql::SqlStatements,
+            tls::MakeRustlsConnect,
+        },
+        sql::{pool::default_pool_max_connections, search::SqlSearchField},
     },
     search::{
         CalendarSearchField, ContactSearchField, EmailSearchField, FileSearchField,
@@ -25,7 +28,7 @@ use ::registry::schema::{enums::PostgreSqlRecyclingMethod, structs};
 use ahash::AHashSet;
 use compact_str::ToCompactString;
 use deadpool_postgres::{Config, Manager, ManagerConfig, PoolConfig, RecyclingMethod, Runtime};
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 use tokio_postgres::NoTls;
 
 impl PostgresStore {
@@ -49,7 +52,7 @@ impl PostgresStore {
         let mut pool = PoolConfig::new(
             config
                 .pool_max_connections
-                .map_or_else(backend::default_pool_max_connections, |max| max as usize),
+                .map_or_else(default_pool_max_connections, |max| max as usize),
         );
         pool.timeouts.wait = response_timeout;
         cfg.pool = pool.into();
@@ -71,7 +74,7 @@ impl PostgresStore {
         let sql = Arc::new(SqlStatements::new());
 
         // SPDX-SnippetBegin
-        // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+        // SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
         // SPDX-License-Identifier: LicenseRef-SEL
         #[cfg(feature = "enterprise")]
         let mut replicas = vec![];
@@ -99,7 +102,7 @@ impl PostgresStore {
         }));
 
         // SPDX-SnippetBegin
-        // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+        // SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
         // SPDX-License-Identifier: LicenseRef-SEL
         #[cfg(feature = "enterprise")]
         if !replicas.is_empty() {
@@ -158,7 +161,7 @@ impl PostgresStore {
 async fn create_search_tables<T: SearchableField + PsqlSearchField + 'static>(
     conn: &PgObject,
 ) -> trc::Result<()> {
-    let table_name = T::index().psql_table();
+    let table_name = T::index().sql_table();
     let mut query = format!("CREATE TABLE IF NOT EXISTS {} (", table_name);
 
     // Add primary key columns

@@ -1,7 +1,7 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
- * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
+ * SPDX-License-Identifier: AGPL-3.0-only
  */
 
 use std::borrow::Cow;
@@ -82,6 +82,47 @@ pub fn source_text(
                 (Some(text), _) => Some(text),
                 (None, html) => html.map(|html| Cow::Owned(html_to_text(&html))),
             },
+            None => None,
+        },
+    })
+}
+
+pub fn plain_text_html(text: &str) -> String {
+    let mut html = String::with_capacity(text.len() + 32);
+    html.push_str("<html><body>");
+    for ch in text.chars() {
+        match ch {
+            '<' => html.push_str("&lt;"),
+            '>' => html.push_str("&gt;"),
+            '&' => html.push_str("&amp;"),
+            '"' => html.push_str("&quot;"),
+            '\n' => html.push_str("<br>"),
+            '\r' => {}
+            _ => html.push(ch),
+        }
+    }
+    html.push_str("</body></html>");
+    html
+}
+
+pub fn is_plain_text_echo(html: &str, text: &str) -> bool {
+    html == plain_text_html(text) || html == text_to_html(text)
+}
+
+pub fn stored_html(props: &PropBag) -> Option<Cow<'_, str>> {
+    Bodies::new(props).html()
+}
+
+pub fn source_html(
+    props: &PropBag,
+    source: BodySource,
+    max_decoded: u32,
+) -> Result<Option<Cow<'_, str>>, ConvertError> {
+    let bodies = Bodies::new(props);
+    Ok(match source {
+        BodySource::Html => bodies.html(),
+        BodySource::Rtf => match bodies.rtf {
+            Some(rtf) => decode_rtf(rtf, max_decoded)?.1,
             None => None,
         },
     })

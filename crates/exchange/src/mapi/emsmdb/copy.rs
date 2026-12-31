@@ -1,23 +1,37 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
- * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
+ * SPDX-License-Identifier: AGPL-3.0-only
  */
 
 use super::{
-    execute::{RopContext, RopError, RopResult},
+    execute::{MailboxView, RopContext, RopError, RopResult},
     folder_store::{RowEdit, is_folder_computed},
     folder_write::OpenFolder,
-    message::{attachment_at, load::embedded, object_row::decode_property},
+    message::{
+        FLAG_STATUS_FLAGGED, attachment_at, email_message_flags, load::embedded,
+        object_row::decode_property,
+    },
+    staged::TouchedFlags,
     state::{Handle, MessageObject, ServerObject},
 };
-use crate::store::{named::AccountNamedProps, object::ExchangeObject};
+use crate::{
+    mapi::ids::IdSpace,
+    store::{named::AccountNamedProps, object::ExchangeObject},
+};
+use common::cache::{email::MessageRef, exchange::ExchangeAccountCache};
+use email::cache::email::MessageCacheAccess;
 use exchange_proto::{
-    convert::model::{AttachData, MessageContent, PropBag as ContentBag},
+    convert::{
+        model::{AttachData, MessageContent, PropBag as ContentBag},
+        tags::message_flags,
+    },
     ics::fx::{Children, CopyItem, tags as subobject},
     mapi::{
         ErrorCode,
-        prop::{NamedPropMap, OwnedPropValue, PropId, PropKey, PropKeyRef, PropTag, tags},
+        prop::{
+            NamedPropMap, OwnedPropValue, PropId, PropKey, PropKeyRef, PropTag, PropType, tags,
+        },
         rop::{
             DecodedRop,
             requests::{CopyProperties, CopyTo},
@@ -27,16 +41,17 @@ use exchange_proto::{
     },
 };
 use smallvec::SmallVec;
+use types::keyword::{FLAGGED, SEEN};
 
 const COPY_MOVE: u8 = 0x01;
 const COPY_NO_OVERWRITE: u8 = 0x02;
 const COPY_VALID: u8 = COPY_MOVE | COPY_NO_OVERWRITE;
 
-type Problems = SmallVec<[PropertyProblem; 8]>;
+type Problems = SmallVec<PropertyProblem, 8>;
 
 enum Selection {
-    Only(SmallVec<[PropTag; 16]>),
-    Except(SmallVec<[PropId; 16]>),
+    Only(SmallVec<PropTag, 16>),
+    Except(SmallVec<PropId, 16>),
 }
 
 impl Selection {
@@ -199,9 +214,9 @@ impl RopContext<'_, '_> {
                 }
                 let root = self.message_root(&source).await?;
                 let content = embedded(&root, &source.path).ok_or(ErrorCode::OBJECT_DELETED)?;
-                let names = self.mailbox(source.mailbox_id).await?.exchange;
-                let names = AccountNamedProps::new(&names);
-                let mut found = SmallVec::<[PropId; 16]>::new();
+                let mailbox = self.mailbox(source.mailbox_id).await?;
+                let names = AccountNamedProps::new(&mailbox.exchange);
+                let mut found = SmallVec::<PropId, 16>::new();
                 let mut items = Vec::new();
                 select_props(
                     &content.props,
@@ -210,6 +225,21 @@ impl RopContext<'_, '_> {
                     &mut found,
                     &mut items,
                 );
+                if let Some(item) = stored_email(&mailbox, &source) {
+                    let touched = match source.staged {
+                        Some(_) => self.staged_message(&source)?.flags_touched,
+                        None => TouchedFlags::default(),
+                    };
+                    overlay_email_state(
+                        item,
+                        &mailbox.exchange,
+                        touched,
+                        &content.props,
+                        &request.selection,
+                        &mut found,
+                        &mut items,
+                    );
+                }
                 request.selection.missing(&found, &mut problems);
                 let dest_message = self.stage_handle(dest_handle).await?;
                 let dest_root = self
@@ -240,7 +270,7 @@ impl RopContext<'_, '_> {
                     .ok_or(ErrorCode::OBJECT_DELETED)?;
                 let names = self.mailbox(source.mailbox_id).await?.exchange;
                 let names = AccountNamedProps::new(&names);
-                let mut found = SmallVec::<[PropId; 16]>::new();
+                let mut found = SmallVec::<PropId, 16>::new();
                 let mut items = Vec::new();
                 select_props(
                     &item.props,
@@ -338,8 +368,8 @@ impl RopContext<'_, '_> {
     ) -> RopResult {
         let names = self.mailbox(source.mailbox_id).await?.exchange;
         let names = AccountNamedProps::new(&names);
-        let mut found = SmallVec::<[PropId; 16]>::new();
-        let mut edits = SmallVec::<[RowEdit; 8]>::new();
+        let mut found = SmallVec::<PropId, 16>::new();
+        let mut edits = SmallVec::<RowEdit, 8>::new();
         if let Some(row) = self.folder_row(source.mailbox_id, source.node).await? {
             for property in row.unarchive::<ExchangeObject>()?.properties.iter() {
                 let Some((key, value)) =
@@ -384,7 +414,7 @@ fn select_props(
     props: &ContentBag,
     selection: &Selection,
     names: &AccountNamedProps<'_>,
-    found: &mut SmallVec<[PropId; 16]>,
+    found: &mut SmallVec<PropId, 16>,
     items: &mut Vec<CopyItem>,
 ) {
     for (key, value) in props.iter() {
@@ -395,6 +425,67 @@ fn select_props(
             }
             items.push(CopyItem::Prop(key.clone(), value.clone()));
         }
+    }
+}
+
+fn stored_email<'x>(mailbox: &'x MailboxView, message: &MessageObject) -> Option<MessageRef<'x>> {
+    if !message.path.is_empty() {
+        return None;
+    }
+    let stored = mailbox
+        .stored_item(message.folder, message.id()?)
+        .filter(|stored| stored.space == IdSpace::Email)?;
+    mailbox.messages.as_ref()?.email_by_id(&stored.id)
+}
+
+fn overlay_email_state(
+    item: MessageRef<'_>,
+    exchange: &ExchangeAccountCache,
+    touched: TouchedFlags,
+    props: &ContentBag,
+    selection: &Selection,
+    found: &mut SmallVec<PropId, 16>,
+    items: &mut Vec<CopyItem>,
+) {
+    let keywords = item.keywords();
+    let mut flags = email_message_flags(item, exchange);
+    if touched.contains(tags::READ)
+        && !touched.contains(tags::MESSAGE_FLAGS)
+        && let Some(OwnedPropValue::Bool(read)) =
+            props.get(PropKeyRef::Tag(tags::READ.id()), PropType::Bool)
+    {
+        flags = if *read {
+            flags | message_flags::READ
+        } else {
+            flags & !message_flags::READ
+        };
+    }
+    let state = [
+        (tags::MESSAGE_FLAGS, Some(OwnedPropValue::I32(flags))),
+        (
+            tags::READ,
+            Some(OwnedPropValue::Bool(keywords & (1 << SEEN) != 0)),
+        ),
+        (
+            tags::FLAG_STATUS,
+            (keywords & (1 << FLAGGED) != 0).then_some(OwnedPropValue::I32(FLAG_STATUS_FLAGGED)),
+        ),
+    ]
+    .into_iter()
+    .filter_map(|(tag, value)| {
+        value
+            .filter(|_| !touched.contains(tag) && selection.allows(tag.id()))
+            .map(|value| (PropKey::tag(tag.id()), tag.id(), value))
+    })
+    .collect::<SmallVec<(PropKey, PropId, OwnedPropValue), 3>>();
+    items.retain(|item| {
+        !matches!(item, CopyItem::Prop(key, _) if state.iter().any(|(overlaid, _, _)| overlaid == key))
+    });
+    for (key, id, value) in state {
+        if !found.contains(&id) {
+            found.push(id);
+        }
+        items.push(CopyItem::Prop(key, value));
     }
 }
 

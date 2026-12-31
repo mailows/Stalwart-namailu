@@ -1,11 +1,11 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
  * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
  */
 
 use crate::{BlobStore, CacheSwapStore, InMemoryStore, registry::bootstrap::Bootstrap};
-#[cfg(feature = "foundation")]
+#[cfg(feature = "foundationdb")]
 use registry::schema::prelude::ObjectType;
 use registry::schema::structs;
 
@@ -14,7 +14,7 @@ const NO_FILESYSTEM: &str = "The filesystem blob store cannot back the cache swa
                              a snapshot after a flag change. Configure the local file cache swap \
                              backend instead";
 // SPDX-SnippetBegin
-// SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+// SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
 // SPDX-License-Identifier: LicenseRef-SEL
 #[cfg(feature = "enterprise")]
 const NO_MIRRORED: &str = "The mirrored blob store cannot back the cache swap tier because its \
@@ -26,7 +26,7 @@ const NO_CHUNKED_KEYS: &str = "The default cache swap store requires a Stalwart 
 
 #[allow(unreachable_patterns)]
 impl BlobStore {
-    #[cfg_attr(not(feature = "foundation"), allow(unused_variables))]
+    #[cfg_attr(not(feature = "foundationdb"), allow(unused_variables))]
     pub async fn build_cache_swap(
         bp: &mut Bootstrap,
         config: structs::BlobSwapStore,
@@ -37,7 +37,7 @@ impl BlobStore {
                 match configured {
                     BlobStore::Fs(_) => Err(NO_FILESYSTEM.to_string()),
                     // SPDX-SnippetBegin
-                    // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+                    // SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
                     // SPDX-License-Identifier: LicenseRef-SEL
                     #[cfg(feature = "enterprise")]
                     BlobStore::Mirrored(_) => Err(NO_MIRRORED.to_string()),
@@ -45,7 +45,7 @@ impl BlobStore {
                     _ => Ok(configured.clone()),
                 }
             }
-            #[cfg(feature = "foundation")]
+            #[cfg(feature = "foundationdb")]
             structs::BlobSwapStore::FoundationDb(store) => {
                 crate::backend::foundationdb::FdbStore::open_shared(
                     store,
@@ -141,7 +141,7 @@ impl TryFrom<InMemoryStore> for CacheSwapStore {
             #[cfg(feature = "redis")]
             InMemoryStore::Redis(store) => Ok(CacheSwapStore::Redis(store)),
             // SPDX-SnippetBegin
-            // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+            // SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
             // SPDX-License-Identifier: LicenseRef-SEL
             #[cfg(all(feature = "enterprise", feature = "redis"))]
             InMemoryStore::Sharded(store) if store.stores.iter().all(InMemoryStore::is_redis) => {

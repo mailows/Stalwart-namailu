@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
  * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
  */
@@ -19,6 +19,7 @@ pub mod backup;
 pub mod boot;
 pub mod console;
 pub mod defaults;
+pub mod migrate;
 pub mod restore;
 pub mod schema;
 #[cfg(target_os = "linux")]

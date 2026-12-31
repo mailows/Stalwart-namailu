@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
  * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
  */
@@ -25,17 +25,15 @@ use compact_str::CompactString;
 use directory::core::secret::{hash_secret, verify_secret_hash};
 use http_proto::{request::fetch_body, *};
 use hyper::StatusCode;
-use jmap::registry::mapping::oauth_client::is_superuser;
+use jmap::registry::mapping::oauth_client::SuperuserAccess;
 use registry::schema::{
     enums::{OAuthGrantType, Permission},
     prelude::UTCDateTime,
     structs::OAuthClient,
 };
 // SPDX-SnippetBegin
-// SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+// SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
 // SPDX-License-Identifier: LicenseRef-SEL
-#[cfg(feature = "enterprise")]
-use jmap::registry::mapping::principal::validate_tenant_quota;
 #[cfg(feature = "enterprise")]
 use registry::schema::enums::TenantStorageQuota;
 // SPDX-SnippetEnd
@@ -47,7 +45,7 @@ use store::{
 };
 use trc::{AddContext, AuthEvent};
 // SPDX-SnippetBegin
-// SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+// SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
 // SPDX-License-Identifier: LicenseRef-SEL
 #[cfg(feature = "enterprise")]
 use types::id::Id;
@@ -171,7 +169,7 @@ impl ClientRegistrationHandler for Server {
         let access_token = self.authenticate_headers(req, &session).await?.access_token;
         access_token.enforce_permission(Permission::SysOAuthClientCreate)?;
         // SPDX-SnippetBegin
-        // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+        // SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
         // SPDX-License-Identifier: LicenseRef-SEL
         #[cfg(feature = "enterprise")]
         let tenant_id = access_token.tenant_id();
@@ -220,7 +218,7 @@ impl ClientRegistrationHandler for Server {
             description: request.client_name.clone(),
             contacts: request.contacts.clone().into(),
             // SPDX-SnippetBegin
-            // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+            // SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
             // SPDX-License-Identifier: LicenseRef-SEL
             #[cfg(feature = "enterprise")]
             member_tenant_id: tenant_id.map(|id| Id::new(id as u64)),
@@ -233,16 +231,18 @@ impl ClientRegistrationHandler for Server {
             ..Default::default()
         };
 
-        if let Err((_, err)) = validate_oauth_client(&client, is_superuser(&access_token)) {
+        if let Err((_, err)) = validate_oauth_client(&client, access_token.is_superuser()) {
             return Ok(registration_error(err));
         }
         // SPDX-SnippetBegin
-        // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+        // SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
         // SPDX-License-Identifier: LicenseRef-SEL
         #[cfg(feature = "enterprise")]
-        if validate_tenant_quota(self, tenant_id, TenantStorageQuota::MaxOauthClients)
-            .await?
-            .is_err()
+        if let Some(tenant_id) = tenant_id
+            && self
+                .tenant_quota_reached(tenant_id, TenantStorageQuota::MaxOauthClients)
+                .await?
+                .is_some()
         {
             return Ok(registration_error(
                 ClientRegistrationError::invalid_client_metadata(

@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
  * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
  */
@@ -7,6 +7,7 @@
 use groupware::calendar::availability::AvailabilityPreference;
 use jmap_proto::object::calendar::IncludeInAvailability;
 
+mod alert;
 pub mod get;
 pub mod set;
 

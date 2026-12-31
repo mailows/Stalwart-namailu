@@ -1,7 +1,7 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
- * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
+ * SPDX-License-Identifier: AGPL-3.0-only
  */
 
 use std::ops::Range;
@@ -209,7 +209,7 @@ impl<'a> Builder<'a, '_> {
                         offset: RopDecodeError::at(offset),
                     });
                 }
-                let mut list: SmallVec<[u16; 8]> = SmallVec::new();
+                let mut list: SmallVec<u16, 8> = SmallVec::new();
                 for _ in 0..count {
                     list.push(self.node(child_depth)?);
                 }

@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
  * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
  */
@@ -436,10 +436,11 @@ impl<'s, 'b> Machine<'s, 'b> {
                 },
                 Op::CallAsync { id, argc } => {
                     let args = self.take_async_args(argc as usize);
-                    return Step::Suspend {
-                        call: AsyncCall::new(id, args, env.arena),
-                        resume: pc,
-                    };
+                    let call = AsyncCall::new(id, args, env.arena);
+                    match env.server.eval_in_process(&call) {
+                        Some(output) => self.push(output.into_variable(env.arena)),
+                        None => return Step::Suspend { call, resume: pc },
+                    }
                 }
                 Op::Index => {
                     let index = self.pop().to_usize().unwrap_or_default();
@@ -489,6 +490,13 @@ impl<'s, 'b> Machine<'s, 'b> {
                 Op::InSet { src, set } => {
                     let value = self.load(src, env);
                     let matched = env.program.set(set).is_some_and(|set| set.contains(value));
+                    self.push(matched.into());
+                }
+                Op::AnyInSet { list, set } => {
+                    let matched = env.program.set(set).is_some_and(|set| {
+                        env.resolver
+                            .any_item(list, env.arena, |item| set.contains(item))
+                    });
                     self.push(matched.into());
                 }
                 Op::Test { target } => {

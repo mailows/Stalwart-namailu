@@ -1,7 +1,7 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
- * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
+ * SPDX-License-Identifier: AGPL-3.0-only
  */
 
 use super::{
@@ -12,21 +12,34 @@ use super::{
     },
 };
 use crate::ews::{
+    calendar::Events,
+    contact::{
+        Contacts,
+        photo::{PhotoContent, PhotoRef},
+    },
     context::EwsContext,
+    groupware::{GroupwareFields, GroupwareKind, files::FileRef, items::GroupwareItems},
     reply::{RESPONSE_CAPACITY, ews_response},
+    task::Tasks,
 };
 use bytes::Bytes;
-use common::Server;
+use common::{MessageStoreCache, Server};
 use email::{
-    cache::{MessageCacheFetch, email::MessageCacheAccess},
+    cache::email::MessageCacheAccess,
     message::metadata::{
-        AddressHeader, ArchivedMessageMetadata, MAX_PROTECTED_VALUE_LEN, MessageView, Occurrence,
-        PartKind, PartView, RawMessage,
+        AddressHeader, ArchivedMessageMetadata, HeaderId, MAX_PROTECTED_VALUE_LEN, MessageView,
+        Occurrence, PartKind, PartView, RawMessage,
     },
 };
 use exchange_proto::{
+    convert::{
+        ical::find_event_attachment,
+        mime::{MULTIPART_SIGNED, Signing},
+        vcard::ContactPhoto,
+    },
     ews::{
         MessageResult, Operation, Status,
+        envelope::MessagesWriter,
         requests::attachment::GetAttachment,
         responses::attachment::AttachmentInfoMessage,
         schema::{BodyTypeResponse, ResponseCode, UnindexedField},
@@ -48,11 +61,12 @@ use exchange_proto::{
 };
 use http_proto::HttpResponse;
 use mail_parser::MessagePart;
-use std::borrow::Cow;
+use std::{borrow::Cow, ops::Range};
 
-pub(super) const DEFAULT_NAME: &str = "attachment";
-pub(super) const DEFAULT_CONTENT_TYPE: &str = "application/octet-stream";
+pub(crate) const DEFAULT_NAME: &str = "attachment";
+pub(crate) const DEFAULT_CONTENT_TYPE: &str = "application/octet-stream";
 const MIME_CHARSET: &str = "UTF-8";
+const SIGNED_NAME: &str = "smime.p7m";
 pub(super) const MAX_CONTENT_BYTES: usize = 64 << 20;
 const BATCH_STOPPED: &str =
     "The response size limit was reached; request the remaining attachments separately.";
@@ -212,58 +226,122 @@ impl AttachedShape {
     }
 }
 
+enum Target {
+    Mail(AttachmentRef),
+    Photo(PhotoRef),
+    File(FileRef),
+}
+
 pub(crate) async fn get_attachment(
     server: &Server,
     ctx: &EwsContext,
     request: &GetAttachment<'_>,
 ) -> trc::Result<HttpResponse> {
     let account_id = ctx.account.account_id;
-    let ids = EmailIds::load(server, ctx).await?;
-    let cache = server.get_cached_messages(account_id).await?;
+    let groupware = request
+        .attachment_ids
+        .iter()
+        .map(|id| match PhotoRef::decode(id) {
+            Some(photo) => Some(Target::Photo(photo)),
+            None => FileRef::decode(id).map(Target::File),
+        })
+        .collect::<Vec<_>>();
+    let wants = |kind: Option<GroupwareKind>| {
+        groupware.iter().any(|target| match (target, kind) {
+            (Some(Target::Photo(_)), None) => true,
+            (Some(Target::File(file)), Some(kind)) => file.kind == kind,
+            _ => false,
+        })
+    };
+    let contacts = if wants(None) {
+        Some(Contacts::load(server, ctx).await?)
+    } else {
+        None
+    };
+    let events = if wants(Some(GroupwareKind::Event)) {
+        Some(Events::load(server, ctx).await?)
+    } else {
+        None
+    };
+    let tasks = if wants(Some(GroupwareKind::Task)) {
+        Some(Tasks::load(server, ctx).await?)
+    } else {
+        None
+    };
+    let mail = if groupware.iter().any(Option::is_none) {
+        Some(EmailIds::load_with_messages(server, ctx).await?)
+    } else {
+        None
+    };
     let shape = AttachedShape::new(request.shape.as_ref());
     let probe = MailShape::mime_only();
     let budget = MAX_CONTENT_BYTES.max(server.core.email.mail_max_size);
     let targets = request
         .attachment_ids
         .iter()
-        .map(|id| {
-            AttachmentRef::decode(ctx, &ids, id).and_then(|mut target| {
-                let message = cache
-                    .email_by_id(&target.item.document_id)
-                    .filter(|message| message.has_mailbox_id(target.item.mailbox_id))
-                    .ok_or(ItemError::AttachmentNotFound)?;
-                target.item = readable_mailbox(
-                    ctx,
-                    target.item,
-                    message.mailboxes().iter().map(|uid| uid.mailbox_id),
-                )
-                .map_err(|err| match err {
-                    ItemError::NotFound => ItemError::AttachmentNotFound,
-                    err => err,
-                })?;
-                Ok(target)
-            })
+        .zip(groupware)
+        .map(|(id, target)| match (target, &mail) {
+            (Some(target), _) => Ok(target),
+            (None, Some((ids, cache))) => mail_target(ctx, ids, cache, id).map(Target::Mail),
+            (None, None) => Err(ItemError::AttachmentNotFound),
         })
         .collect::<Vec<_>>();
     let mut out = Vec::with_capacity(RESPONSE_CAPACITY);
     let mut messages = ctx.envelope(&mut out).shape_a(Operation::GetAttachment);
     let mut served = 0usize;
     for run in targets.chunk_by(|a, b| match (a, b) {
-        (Ok(a), Ok(b)) => a.item == b.item,
+        (Ok(Target::Mail(a)), Ok(Target::Mail(b))) => a.item == b.item,
         _ => false,
     }) {
-        let Some(Ok(first)) = run.first() else {
+        let (Some(Ok(Target::Mail(first))), Some((ids, cache))) = (run.first(), &mail) else {
             for target in run {
-                if let Err(err) = target {
-                    messages.message(&MessageResult::<AttachmentInfoMessage> {
+                match target {
+                    Ok(Target::Photo(photo)) => {
+                        photo_message(
+                            server,
+                            &mut messages,
+                            contacts.as_ref(),
+                            *photo,
+                            &mut served,
+                            budget,
+                        )
+                        .await?
+                    }
+                    Ok(Target::File(file)) => match file.kind {
+                        GroupwareKind::Event => {
+                            file_message(
+                                server,
+                                &mut messages,
+                                events.as_ref(),
+                                *file,
+                                &mut served,
+                                budget,
+                            )
+                            .await?
+                        }
+                        GroupwareKind::Task => {
+                            file_message(
+                                server,
+                                &mut messages,
+                                tasks.as_ref(),
+                                *file,
+                                &mut served,
+                                budget,
+                            )
+                            .await?
+                        }
+                        GroupwareKind::Contact => messages.message(&not_found()),
+                    },
+                    Ok(Target::Mail(_)) => messages.message(&not_found()),
+                    Err(err) => messages.message(&MessageResult::<AttachmentInfoMessage> {
                         status: err.status(),
                         body: None,
-                    });
+                    }),
                 }
             }
             continue;
         };
-        let mail = LoadedMail::load(server, account_id, &cache, first.item, &probe).await?;
+        let mail = LoadedMail::load(server, account_id, cache, first.item, &probe).await?;
         let headers = mail.as_ref().map(LoadedMail::headers).transpose()?;
         let view = match (&mail, &headers) {
             (Some(mail), Some(headers)) => Some(MailView::new(mail, headers, false)?),
@@ -273,29 +351,26 @@ pub(crate) async fn get_attachment(
             .as_ref()
             .zip(view.as_ref())
             .and_then(|(mail, view)| view.source(mail));
-        for target in run.iter().flatten() {
-            let Some((part, path)) = source
+        let root_signing = view.as_ref().map_or(Signing::None, MailView::signing);
+        for target in run.iter().filter_map(|target| match target {
+            Ok(Target::Mail(target)) => Some(target),
+            _ => None,
+        }) {
+            let Some((part, path, signing)) = source
                 .as_ref()
-                .and_then(|(meta, _)| locate(meta.root(), target))
+                .and_then(|(meta, _)| locate(meta.root(), root_signing, target))
             else {
                 messages.message(&not_found());
                 continue;
             };
-            let size = usize::try_from(part.decoded_size()).unwrap_or(usize::MAX);
+            let size = signed_size(part, signing);
             if served > 0 && served.saturating_add(size) > budget {
-                messages.message(&MessageResult::<AttachmentInfoMessage> {
-                    status: Status::warning(
-                        ResponseCode::ErrorBatchProcessingStopped,
-                        BATCH_STOPPED,
-                    ),
-                    body: None,
-                });
+                messages.message(&batch_stopped());
                 continue;
             }
-            let Some(attachment) = source
-                .as_ref()
-                .and_then(|(meta, raw)| attached(&ids, target.item, path, meta, part, raw, &shape))
-            else {
+            let Some(attachment) = source.as_ref().and_then(|(meta, raw)| {
+                attached(ids, target.item, path, meta, (part, signing), raw, &shape)
+            }) else {
                 messages.message(&not_found());
                 continue;
             };
@@ -312,13 +387,163 @@ pub(crate) async fn get_attachment(
     Ok(ews_response(out))
 }
 
+fn mail_target(
+    ctx: &EwsContext,
+    ids: &EmailIds,
+    cache: &MessageStoreCache,
+    id: &AttachmentId<'_>,
+) -> Result<AttachmentRef, ItemError> {
+    let mut target = AttachmentRef::decode(ctx, ids, id)?;
+    let message = cache
+        .email_by_id(&target.item.document_id)
+        .filter(|message| message.has_mailbox_id(target.item.mailbox_id))
+        .ok_or(ItemError::AttachmentNotFound)?;
+    target.item = readable_mailbox(
+        ctx,
+        target.item,
+        message.mailboxes().iter().map(|uid| uid.mailbox_id),
+    )
+    .map_err(|err| match err {
+        ItemError::NotFound => ItemError::AttachmentNotFound,
+        err => err,
+    })?;
+    Ok(target)
+}
+
+async fn photo_message(
+    server: &Server,
+    messages: &mut MessagesWriter<'_>,
+    contacts: Option<&Result<Contacts, ItemError>>,
+    photo: PhotoRef,
+    served: &mut usize,
+    budget: usize,
+) -> trc::Result<()> {
+    let loaded = match contacts {
+        Some(Ok(contacts)) => contacts
+            .load_photo(server, photo)
+            .await?
+            .map(|loaded| (contacts, loaded)),
+        Some(Err(err)) => Err(*err),
+        None => Err(ItemError::AttachmentNotFound),
+    };
+    let (contacts, loaded) = match loaded {
+        Ok(loaded) => loaded,
+        Err(err) => {
+            messages.message(&MessageResult::<AttachmentInfoMessage> {
+                status: err.status(),
+                body: None,
+            });
+            return Ok(());
+        }
+    };
+    let Some(current) = loaded.content.as_ref().and_then(ContactPhoto::of) else {
+        messages.message(&not_found());
+        return Ok(());
+    };
+    let size = current.data.len();
+    if *served > 0 && served.saturating_add(size) > budget {
+        messages.message(&batch_stopped());
+        return Ok(());
+    }
+    *served = served.saturating_add(size);
+    messages.message(&MessageResult {
+        status: Status::SUCCESS,
+        body: Some(AttachmentInfoMessage {
+            attachments: vec![contacts.photo_attachment(
+                photo.contact,
+                current,
+                PhotoContent::Bytes,
+            )],
+        }),
+    });
+    Ok(())
+}
+
+async fn file_message<F: GroupwareFields>(
+    server: &Server,
+    messages: &mut MessagesWriter<'_>,
+    items: Option<&Result<GroupwareItems<F>, ItemError>>,
+    file: FileRef,
+    served: &mut usize,
+    budget: usize,
+) -> trc::Result<()> {
+    let loaded = match items {
+        Some(Ok(items)) => items
+            .load_file_ical(server, file)
+            .await?
+            .map(|ical| (items, ical)),
+        Some(Err(err)) => Err(*err),
+        None => Err(ItemError::AttachmentNotFound),
+    };
+    let (items, ical) = match loaded {
+        Ok(loaded) => loaded,
+        Err(err) => {
+            messages.message(&MessageResult::<AttachmentInfoMessage> {
+                status: err.status(),
+                body: None,
+            });
+            return Ok(());
+        }
+    };
+    let Some(current) = find_event_attachment(&ical, file.reference) else {
+        messages.message(&not_found());
+        return Ok(());
+    };
+    let size = current.data.len();
+    if *served > 0 && served.saturating_add(size) > budget {
+        messages.message(&batch_stopped());
+        return Ok(());
+    }
+    *served = served.saturating_add(size);
+    messages.message(&MessageResult {
+        status: Status::SUCCESS,
+        body: Some(AttachmentInfoMessage {
+            attachments: vec![Attachment::File(
+                AttachmentFields {
+                    attachment_id: Some(items.file_id(file.item, current.reference())),
+                    name: Some(Cow::Borrowed(current.name.unwrap_or(DEFAULT_NAME))),
+                    content_type: Some(Cow::Borrowed(
+                        current.content_type.unwrap_or(DEFAULT_CONTENT_TYPE),
+                    )),
+                    size: Some(i32::try_from(size).unwrap_or(i32::MAX)),
+                    is_inline: Some(false),
+                    ..Default::default()
+                },
+                FileAttachmentFields {
+                    content: Some(XBinary::Borrowed(current.data)),
+                    ..Default::default()
+                },
+            )],
+        }),
+    });
+    Ok(())
+}
+
 pub(super) fn attachment_list<'x>(
     ids: &EmailIds,
     item: MailItem,
     message: MessageView<'x>,
+    signing: Signing,
     parent: Option<&AttachmentPath>,
     last_modified: Option<DateTime>,
 ) -> Option<Attachments<'x>> {
+    if signing != Signing::None {
+        let part = message.root_part();
+        let id = ids.attachment_id(
+            item,
+            PartFingerprint::of_view(part).value(),
+            child_path(parent, 0)?,
+        );
+        let mut fields = signed_fields(id, part, signing);
+        fields.last_modified_time = last_modified;
+        return Some(Attachments(vec![Attachment::File(
+            fields,
+            FileAttachmentFields {
+                is_contact_photo: Some(false),
+                ..Default::default()
+            },
+        )]));
+    }
     let list = message
         .attachments()
         .enumerate()
@@ -343,14 +568,83 @@ pub(super) fn attachment_list<'x>(
     (!list.is_empty()).then_some(Attachments(list))
 }
 
+pub(super) fn message_signing(message: MessageView<'_>) -> Signing {
+    let root = message.root_part();
+    root.content_type().map_or(Signing::None, |content_type| {
+        Signing::detect(
+            content_type.ctype(),
+            content_type.subtype().unwrap_or_default(),
+            || content_type.attribute("protocol"),
+            || root.attachment_name(),
+        )
+    })
+}
+
+fn signed_ranges(part: PartView<'_>) -> Option<[Range<usize>; 2]> {
+    let headers = part.headers();
+    let field = headers.last(HeaderId::CONTENT_TYPE)?.field_range();
+    let rest = headers
+        .iter()
+        .map(|header| header.field_range().end)
+        .max()?;
+    let end = part.offset_end();
+    (rest <= end).then_some([field, rest..end])
+}
+
+fn signed_size(part: PartView<'_>, signing: Signing) -> usize {
+    match signing {
+        Signing::Clear => {
+            signed_ranges(part).map_or(0, |[field, rest]| field.len().saturating_add(rest.len()))
+        }
+        Signing::Opaque | Signing::None => {
+            usize::try_from(part.decoded_size()).unwrap_or(usize::MAX)
+        }
+    }
+}
+
+fn signed_fields<'x>(
+    id: AttachmentId<'static>,
+    part: PartView<'x>,
+    signing: Signing,
+) -> AttachmentFields<'x> {
+    AttachmentFields {
+        attachment_id: Some(id),
+        name: Some(Cow::Borrowed(SIGNED_NAME)),
+        content_type: Some(match signing {
+            Signing::Clear => Cow::Borrowed(MULTIPART_SIGNED),
+            Signing::Opaque | Signing::None => part
+                .content_type()
+                .map_or(Cow::Borrowed(DEFAULT_CONTENT_TYPE), |content_type| {
+                    content_type.mime_type()
+                }),
+        }),
+        size: Some(i32::try_from(signed_size(part, signing)).unwrap_or(i32::MAX)),
+        is_inline: Some(false),
+        ..Default::default()
+    }
+}
+
 fn locate<'x>(
     root: MessageView<'x>,
+    root_signing: Signing,
     target: &AttachmentRef,
-) -> Option<(PartView<'x>, AttachmentPath)> {
+) -> Option<(PartView<'x>, AttachmentPath, Signing)> {
     let (last, parents) = target.path.as_slice().split_last()?;
     let mut message = root;
+    let mut signing = root_signing;
     for index in parents {
+        if signing != Signing::None {
+            return None;
+        }
         message = message.attachments().nth(usize::from(*index))?.nested()?;
+        signing = message_signing(message);
+    }
+    if signing != Signing::None {
+        let part = message.root_part();
+        return (*last == 0 && PartFingerprint::of_view(part) == target.fingerprint)
+            .then(|| sibling_path(parents, 0))
+            .flatten()
+            .map(|path| (part, path, signing));
     }
     let (index, part) =
         target
@@ -358,7 +652,7 @@ fn locate<'x>(
             .find(message.attachments(), usize::from(*last), |part| {
                 Some(PartFingerprint::of_view(*part))
             })?;
-    Some((part, sibling_path(parents, index)?))
+    Some((part, sibling_path(parents, index)?, Signing::None))
 }
 
 pub(super) fn sibling_path(parents: &[u16], index: usize) -> Option<AttachmentPath> {
@@ -379,15 +673,35 @@ fn attached<'x>(
     item: MailItem,
     path: AttachmentPath,
     meta: &'x ArchivedMessageMetadata,
-    part: PartView<'x>,
+    (part, signing): (PartView<'x>, Signing),
     raw: &RawMessage<'x>,
     shape: &AttachedShape,
 ) -> Option<Attachment<'x>> {
-    let fields = common_fields(
-        ids.attachment_id(item, PartFingerprint::of_view(part).value(), path.clone()),
-        part,
-    );
+    let id = ids.attachment_id(item, PartFingerprint::of_view(part).value(), path.clone());
     let source = meta.source(part.message(), *raw)?;
+    let content = match signing {
+        Signing::None => None,
+        Signing::Opaque => Some(binary(part.decoded(&source))),
+        Signing::Clear => {
+            let [field, rest] = signed_ranges(part)?;
+            let field = source.get(field)?;
+            let rest = source.get(rest)?;
+            let mut entity = Vec::with_capacity(field.len().saturating_add(rest.len()));
+            entity.extend_from_slice(&field);
+            entity.extend_from_slice(&rest);
+            Some(XBinary::Bytes(Bytes::from(entity)))
+        }
+    };
+    if let Some(content) = content {
+        return Some(Attachment::File(
+            signed_fields(id, part, signing),
+            FileAttachmentFields {
+                content: Some(content),
+                ..Default::default()
+            },
+        ));
+    }
+    let fields = common_fields(id, part);
     Some(match part.nested() {
         Some(message) => {
             let nested = meta.source(message, *raw)?;
@@ -396,13 +710,14 @@ fn attached<'x>(
             let sent = envelope
                 .datetime()
                 .and_then(|sent| date_time(sent.to_timestamp()));
-            let attachments = attachment_list(ids, item, message, Some(&path), None);
+            let signing = message_signing(message);
+            let attachments = attachment_list(ids, item, message, signing, Some(&path), None);
             let item = ItemFields {
                 mime_content: shape.mime.then(|| MimeContent {
                     character_set: Some(Cow::Borrowed(MIME_CHARSET)),
                     content: binary(part.decoded(&source)),
                 }),
-                item_class: Some(Cow::Borrowed(MESSAGE_CLASS)),
+                item_class: Some(Cow::Borrowed(signing.class().unwrap_or(MESSAGE_CLASS))),
                 subject: envelope.subject().map(Cow::Borrowed),
                 body: Some(body(message, &nested, shape.body_type, &shape.html, None)),
                 has_attachments: Some(attachments.is_some()),
@@ -483,6 +798,13 @@ fn binary(content: Cow<'_, [u8]>) -> XBinary<'_> {
     match content {
         Cow::Borrowed(bytes) => XBinary::Borrowed(bytes),
         Cow::Owned(bytes) => XBinary::Bytes(Bytes::from(bytes)),
+    }
+}
+
+fn batch_stopped() -> MessageResult<'static, AttachmentInfoMessage<'static>> {
+    MessageResult {
+        status: Status::warning(ResponseCode::ErrorBatchProcessingStopped, BATCH_STOPPED),
+        body: None,
     }
 }
 

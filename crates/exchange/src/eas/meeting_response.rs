@@ -1,7 +1,7 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
- * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
+ * SPDX-License-Identifier: AGPL-3.0-only
  */
 
 use super::{
@@ -36,9 +36,12 @@ use exchange_proto::{
         MeetingRole, ParticipationError, RecurrenceId, event_invitation, event_meeting_role,
     },
     eas::{
-        commands::meeting_response::{
-            MeetingResponseItem, MeetingResponseRequest, MeetingResponseResponse,
-            MeetingResponseResult, UserResponse,
+        commands::{
+            appdata::Compact,
+            meeting_response::{
+                MeetingResponseItem, MeetingResponseRequest, MeetingResponseResponse,
+                MeetingResponseResult, UserResponse,
+            },
         },
         http::Command,
         status::{CommonStatus, MeetingResponseStatus},
@@ -49,11 +52,13 @@ use exchange_proto::{
 };
 use groupware::{
     cache::GroupwareCache,
-    calendar::{
-        itip::{ItipAutoAdd, ItipIngest, ItipIngestError, ItipOrigin},
-        write::{EventWriter, ItipMode},
+    calendar::event::writer::{EventWriter, ItipMode},
+    scheduling::{
+        ItipError,
+        counter::TimeProposal,
+        ingest::{ItipAutoAdd, ItipIngest, ItipIngestError, ItipOrigin},
     },
-    scheduling::ItipError,
+    write::WriteContext,
 };
 use jiff::Timestamp;
 use smallvec::SmallVec;
@@ -68,6 +73,30 @@ use types::{
     type_state::DataType,
 };
 use utils::sanitize_email;
+
+fn proposed_times(
+    item: &MeetingResponseItem<'_>,
+    version: ProtocolVersion,
+) -> Result<Option<(Timestamp, Timestamp)>, MeetingResponseStatus> {
+    let Some(response) = item
+        .send_response
+        .as_ref()
+        .filter(|_| version >= ProtocolVersion::V161)
+    else {
+        return Ok(None);
+    };
+    match (response.proposed_start_time, response.proposed_end_time) {
+        (None, None) => Ok(None),
+        (Some(start), Some(end)) => {
+            let instant = |time: Compact| {
+                Timestamp::from_second(time.0.0.0)
+                    .map_err(|_| MeetingResponseStatus::from(CommonStatus::INVALID_DATE_TIME))
+            };
+            Ok(Some((instant(start)?, instant(end)?)))
+        }
+        _ => Err(MeetingResponseStatus::INVALID_REQUEST),
+    }
+}
 
 pub trait EasMeetingResponse: Sync + Send {
     fn eas_meeting_response(
@@ -139,13 +168,13 @@ impl EasMeetingResponse for Server {
                     .and_then(|collection_id| ctx.resolve_collection(collection_id))
                     .map(|scoped| scoped.owner)
             })
-            .collect::<SmallVec<[Option<FolderOwner>; 8]>>();
+            .collect::<SmallVec<Option<FolderOwner>, 8>>();
         let mut answers = request
             .requests
             .iter()
             .map(|_| Answered::status(MeetingResponseStatus::INVALID_REQUEST))
             .collect::<Vec<_>>();
-        let mut accounts: SmallVec<[FolderOwner; 2]> = SmallVec::new();
+        let mut accounts: SmallVec<FolderOwner, 2> = SmallVec::new();
         for owner in owners.iter().flatten() {
             if !accounts.contains(owner) {
                 accounts.push(*owner);
@@ -162,7 +191,7 @@ impl EasMeetingResponse for Server {
                 resources: OnceCell::new(),
                 account_info: OnceCell::new(),
             };
-            let mut retired = SmallVec::<[EasServerId; 8]>::new();
+            let mut retired = SmallVec::<EasServerId, 8>::new();
             for ((item, item_owner), answer) in
                 request.requests.iter().zip(&owners).zip(&mut answers)
             {
@@ -196,6 +225,9 @@ impl EasMeetingResponse for Server {
 
 impl Responder<'_> {
     async fn answer(&self, item: &MeetingResponseItem<'_>) -> trc::Result<Answered> {
+        if item.instance_id.is_some() && self.ctx.version < ProtocolVersion::V141 {
+            return Ok(Answered::status(MeetingResponseStatus::INVALID_REQUEST));
+        }
         let Some(target) = self.target(item).await? else {
             return Ok(Answered::status(MeetingResponseStatus::INVALID_REQUEST));
         };
@@ -215,6 +247,15 @@ impl Responder<'_> {
             },
             None => None,
         };
+        let proposal = match proposed_times(item, self.ctx.version) {
+            Ok(Some((start, end))) => Some(TimeProposal {
+                start,
+                end,
+                zone: self.ctx.zone(self.server).await?,
+            }),
+            Ok(None) => None,
+            Err(status) => return Ok(Answered::status(status)),
+        };
         let itip = if self.ctx.version >= ProtocolVersion::V160 && item.send_response.is_some() {
             ItipMode::Send
         } else {
@@ -227,6 +268,9 @@ impl Responder<'_> {
         };
         let in_mail = matches!(target, Target::Mail(_));
         let (calendar_id, document_id, instance, imported) = match target {
+            Target::Calendar(_) if self.ctx.version < ProtocolVersion::V141 => {
+                return Ok(Answered::status(MeetingResponseStatus::INVALID_REQUEST));
+            }
             Target::Calendar(calendar_id) if request.container == calendar_id => {
                 (calendar_id, request.id, instance, None)
             }
@@ -240,7 +284,7 @@ impl Responder<'_> {
                     Ok(Some(invited)) => (
                         invited.calendar_id,
                         invited.document_id,
-                        instance.or(invited.instance),
+                        invited.instance,
                         invited.imported,
                     ),
                     Ok(None) => {
@@ -261,13 +305,22 @@ impl Responder<'_> {
             None => self.resources().await?,
         };
         let writer = self.writer(resources).await?;
+        let note = item
+            .send_response
+            .as_ref()
+            .filter(|_| self.ctx.version >= ProtocolVersion::V160)
+            .and_then(|response| response.body.as_ref())
+            .and_then(|body| body.description());
         let response = MeetingResponse {
             calendar_id,
             document_id,
             instance,
+            occurrence_date: None,
             reply,
+            note: note.as_deref().unwrap_or_default(),
             itip,
             unchanged: UnchangedReply::Apply,
+            proposal,
         };
         let outcome = match respond_to_meeting(&writer, response).await {
             Ok(outcome) => outcome,
@@ -286,7 +339,10 @@ impl Responder<'_> {
                 Answered::status(CommonStatus::NO_RECURRENCE_IN_CALENDAR.into())
             }
             Err(
-                MeetingError::Participation(_) | MeetingError::TooLarge | MeetingError::Write(_),
+                MeetingError::Participation(_)
+                | MeetingError::TooLarge
+                | MeetingError::Counter(_)
+                | MeetingError::Write(_),
             ) => Answered::status(MeetingResponseStatus::INVALID_REQUEST),
         };
         if in_mail && answered.status == MeetingResponseStatus::SUCCESS {
@@ -397,10 +453,12 @@ impl Responder<'_> {
             return Ok(Err(INVALID));
         };
         let meta = row.unarchive().caused_by(trc::location!())?;
-        let Some(part) =
-            MeetingPart::find(meta, self.server.core.groupware.itip_inbound_max_ical_size)
-                .filter(MeetingPart::is_request)
-        else {
+        let Some(part) = MeetingPart::find(
+            meta,
+            self.server.core.groupware.itip_inbound_max_ical_size,
+            self.ctx.version,
+        )
+        .filter(MeetingPart::is_request) else {
             return Ok(Err(INVALID));
         };
         let Some(blob) = self
@@ -537,13 +595,13 @@ impl Responder<'_> {
         &'r self,
         resources: &'r Arc<GroupwareResources>,
     ) -> trc::Result<EventWriter<'r>> {
-        Ok(EventWriter {
+        Ok(EventWriter::new(WriteContext {
             server: self.server,
             access_token: &self.ctx.access_token,
             account_id: self.ctx.account_id,
             resources,
             account_info: self.account_info().await?,
-        })
+        }))
     }
 }
 
@@ -567,3 +625,8 @@ fn store_status(err: trc::Error) -> trc::Result<MeetingResponseStatus> {
         _ => Err(err),
     }
 }
+
+#[cfg(all(test, stalwart_tests))]
+#[rustfmt::skip]
+#[path = "../../../../../stalwart-tests/unit/exchange/src/eas/meeting_response/tests.rs"]
+mod tests;

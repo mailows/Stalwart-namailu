@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
  * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
  */
@@ -10,14 +10,32 @@ use super::{
     request::DavPropertyValue,
 };
 use hyper::StatusCode;
-use std::{borrow::Cow, fmt::Display};
+use std::borrow::Cow;
 
+#[derive(Default)]
 pub struct MultiStatus {
-    pub namespaces: Namespaces,
-    pub response: List<Response>,
-    pub response_description: Option<ResponseDescription>,
-    pub sync_token: Option<SyncToken>,
+    pub(crate) namespaces: Namespaces,
+    pub(crate) head_namespaces: Namespaces,
+    pub(crate) head_len: usize,
+    pub(crate) body: String,
+    pub(crate) response_description: Option<ResponseDescription>,
+    pub(crate) sync_token: Option<SyncToken>,
 }
+
+pub struct ResponseWriter<'x> {
+    pub(crate) out: &'x mut String,
+    pub(crate) start: usize,
+    pub(crate) has_propstat: bool,
+    pub(crate) has_values: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(
+    all(test, stalwart_tests),
+    derive(serde::Serialize, serde::Deserialize)
+)]
+#[repr(transparent)]
+pub struct RenderedResponse(pub(crate) String);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(
@@ -39,7 +57,7 @@ pub struct Response {
 )]
 pub enum ResponseType {
     PropStat(List<PropStat>),
-    Status { href: List<Href>, status: Status },
+    Status(Status),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -73,13 +91,31 @@ pub struct SyncToken(pub String);
 #[repr(transparent)]
 pub struct Href(pub String);
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(
+    all(test, stalwart_tests),
+    derive(serde::Serialize, serde::Deserialize)
+)]
+pub struct CalendarUserAddresses {
+    pub preferred: Href,
+    pub others: List<Href>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
+#[cfg_attr(
+    all(test, stalwart_tests),
+    derive(serde::Serialize, serde::Deserialize)
+)]
+#[repr(transparent)]
+pub struct EmailAddress(pub String);
+
 #[derive(Debug, Default, Clone, PartialEq, Eq, Hash)]
 #[cfg_attr(
     all(test, stalwart_tests),
     derive(serde::Serialize, serde::Deserialize)
 )]
 #[repr(transparent)]
-pub struct List<T: Display>(pub Vec<T>);
+pub struct List<T>(pub Vec<T>);
 
 pub struct MkColResponse {
     pub namespaces: Namespaces,
@@ -166,7 +202,7 @@ pub enum GrantDeny {
 )]
 pub enum Principal {
     Href(Href),
-    Response(Response),
+    Response(RenderedResponse),
     All,
     #[default]
     Authenticated,
@@ -355,12 +391,6 @@ impl From<String> for Href {
 impl From<&str> for Href {
     fn from(value: &str) -> Self {
         Self(value.to_string())
-    }
-}
-
-impl MultiStatus {
-    pub fn is_empty(&self) -> bool {
-        self.response.0.is_empty()
     }
 }
 

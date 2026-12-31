@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
  * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
  */
@@ -23,6 +23,15 @@ pub trait ResolveVariable: Sync + Send {
 
     fn resolve_global<'a>(&'a self, _: &str, _: &'a Bump) -> Variable<'a> {
         Variable::Integer(0)
+    }
+
+    fn any_item(
+        &self,
+        list: ExpressionVariable,
+        arena: &Bump,
+        matches: impl Fn(Variable<'_>) -> bool,
+    ) -> bool {
+        self.resolve_variable(list, arena).any_item(matches)
     }
 }
 

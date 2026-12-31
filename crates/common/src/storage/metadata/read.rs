@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
  * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
  */
@@ -64,21 +64,6 @@ impl Server {
             cb,
         )
         .await
-    }
-
-    pub async fn all_metadata_containers<CB>(
-        &self,
-        account_id: u32,
-        collection: Collection,
-        cb: CB,
-    ) -> trc::Result<()>
-    where
-        CB: for<'x> FnMut(u32, MetadataView<'x>, StoredContainer) -> trc::Result<bool>
-            + Send
-            + Sync,
-    {
-        self.all_containers_of(account_id, collection, MetadataClass::Shared, cb)
-            .await
     }
 
     pub async fn all_private_metadata_containers<CB>(

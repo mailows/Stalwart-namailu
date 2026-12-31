@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
  * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
  */
@@ -111,7 +111,7 @@ impl WkdUrl {
     }
 }
 
-fn local_part_hash(local_part: &str) -> String {
+pub fn local_part_hash(local_part: &str) -> String {
     let digest = Sha1::digest(local_part.to_ascii_lowercase().as_bytes());
     let mut encoded = String::with_capacity(32);
     let mut buffer = 0u32;

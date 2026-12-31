@@ -1,7 +1,7 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
- * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
+ * SPDX-License-Identifier: AGPL-3.0-only
  */
 
 use std::borrow::Cow;
@@ -52,8 +52,8 @@ impl SearchStore {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum QueryNode<'a> {
-    And(SmallVec<[u16; 4]>),
-    Or(SmallVec<[u16; 4]>),
+    And(SmallVec<u16, 4>),
+    Or(SmallVec<u16, 4>),
     Text(Cow<'a, str>),
     FreeText(Cow<'a, str>),
     Class(Class),
@@ -220,8 +220,8 @@ pub struct SearchOptions<'a> {
     pub deep_traversal: bool,
     pub rebuild_results: bool,
     pub mime_support: Option<u8>,
-    pub body_preferences: SmallVec<[BodyPreference; 2]>,
-    pub body_part_preferences: SmallVec<[BodyPreference; 1]>,
+    pub body_preferences: SmallVec<BodyPreference, 2>,
+    pub body_part_preferences: SmallVec<BodyPreference, 1>,
     pub rights_management_support: Option<bool>,
     pub picture: Option<PictureOptions>,
 }

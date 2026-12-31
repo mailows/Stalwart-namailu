@@ -1,7 +1,7 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
- * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
+ * SPDX-License-Identifier: AGPL-3.0-only
  */
 
 use super::{RowPurpose, TableRow, filter::SortKey, rops::row_count};
@@ -30,7 +30,7 @@ pub(super) const LEAF_ROW: i32 = 1;
 const EXPANDED_CATEGORY: i32 = 3;
 const COLLAPSED_CATEGORY: i32 = 4;
 
-pub type SortKeys = SmallVec<[SortKey; 2]>;
+pub type SortKeys = SmallVec<SortKey, 2>;
 
 struct Group {
     level: u16,
@@ -386,7 +386,7 @@ fn by_maximum(
 
 fn groups(keyed: &[(SortKeys, TableRow)], depth: usize) -> Vec<Group> {
     let mut groups: Vec<Group> = Vec::new();
-    let mut open: SmallVec<[usize; 4]> = SmallVec::new();
+    let mut open: SmallVec<usize, 4> = SmallVec::new();
     let mut previous: Option<&[SortKey]> = None;
     for (index, (keys, _)) in keyed.iter().enumerate() {
         let keys = keys.get(..depth).unwrap_or(keys);

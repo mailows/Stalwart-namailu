@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
  * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
  */
@@ -18,6 +18,7 @@ pub const JSCONTACT_VERSION: &str = "1.0";
 
 pub mod export;
 pub mod import;
+mod mapping;
 pub mod parser;
 pub mod types;
 

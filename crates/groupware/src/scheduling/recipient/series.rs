@@ -1,10 +1,14 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
  * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
  */
 
-use crate::scheduling::{ItipTime, ItipTimeKind, itip::itip_date_entry};
+use crate::{
+    calendar::expand::SECONDS_PER_DAY,
+    scheduling::{ItipTime, ItipTimeKind, itip::ItipExportEntry},
+};
+use ahash::AHashSet;
 use calcard::{
     common::{
         PartialDateTime,
@@ -20,7 +24,6 @@ use std::{borrow::Cow, cell::OnceCell};
 
 mod occurrence;
 
-const SECONDS_PER_DAY: i64 = 86400;
 const EXPANSION_COMPONENT_ID: u32 = 1;
 
 pub(crate) struct Series<'x> {
@@ -190,13 +193,77 @@ impl<'x> Series<'x> {
         is_instance && !self.is_exdate(start)
     }
 
+    pub(crate) fn exdates_without(&self, starts: &AHashSet<i64>) -> Option<Vec<ICalendarEntry>> {
+        let master = self.master.as_ref()?;
+        let mut is_changed = false;
+        let entries = master
+            .component
+            .properties(&ICalendarProperty::Exdate)
+            .map(|entry| ICalendarEntry {
+                name: ICalendarProperty::Exdate,
+                params: entry.params.clone(),
+                values: entry
+                    .values
+                    .iter()
+                    .filter(|value| {
+                        let is_removed = value
+                            .as_partial_date_time()
+                            .and_then(|date| self.timestamp(date, entry.tz_id()))
+                            .is_some_and(|start| starts.contains(&start));
+                        is_changed |= is_removed;
+                        !is_removed
+                    })
+                    .cloned()
+                    .collect(),
+            })
+            .filter(|entry| !entry.values.is_empty())
+            .collect::<Vec<_>>();
+        is_changed.then_some(entries)
+    }
+
+    pub(crate) fn named_occurrence(
+        &self,
+        recurrence_id: &ICalendarEntry,
+        start: i64,
+        is_known: impl Fn(i64) -> bool,
+    ) -> Option<i64> {
+        let is_date = self.master.as_ref().is_some_and(|master| {
+            matches!(master.start_form, StartForm::Date) && master.tz_id.is_none()
+        });
+        let is_occurrence = |start: i64| {
+            (!is_date || start.rem_euclid(SECONDS_PER_DAY) == 0)
+                && (is_known(start) || self.has_occurrence(start))
+        };
+        let wall_clock = self
+            .wall_clock(recurrence_id)
+            .filter(|wall_clock| *wall_clock != start && is_occurrence(*wall_clock));
+        match (wall_clock, is_occurrence(start)) {
+            (Some(wall_clock), false) => Some(wall_clock),
+            (None, true) => Some(start),
+            (Some(_), true) | (None, false) => None,
+        }
+    }
+
+    fn wall_clock(&self, recurrence_id: &ICalendarEntry) -> Option<i64> {
+        let date = recurrence_id.values.first()?.as_partial_date_time()?;
+        if date.has_zone() {
+            return None;
+        }
+        let start = date.to_date_time_with_tz(Tz::Floating)?.timestamp();
+        match self.master.as_ref()?.start_form {
+            StartForm::Date if start.rem_euclid(SECONDS_PER_DAY) != 0 => None,
+            StartForm::Date | StartForm::Floating => Some(start),
+            StartForm::Utc => None,
+        }
+    }
+
     fn is_rdate(&self, start: i64) -> bool {
         self.master
             .as_ref()
             .is_some_and(|master| master.rdates.binary_search(&start).is_ok())
     }
 
-    fn is_exdate(&self, start: i64) -> bool {
+    pub(crate) fn is_exdate(&self, start: i64) -> bool {
         self.master.as_ref().is_some_and(|master| {
             master
                 .component
@@ -466,7 +533,7 @@ impl<'x> SeriesPlan<'x> {
     pub(super) fn exdates(&self) -> impl Iterator<Item = ICalendarEntry> + '_ {
         self.exdates
             .iter()
-            .map(|entry| itip_date_entry(ICalendarProperty::Exdate, entry))
+            .map(|entry| entry.to_date_entry(ICalendarProperty::Exdate))
     }
 }
 

@@ -1,7 +1,7 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
- * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
+ * SPDX-License-Identifier: AGPL-3.0-only
  */
 
 use super::task_list_of;
@@ -33,7 +33,7 @@ use exchange_proto::{
         },
     },
 };
-use groupware::calendar::write::ItipMode;
+use groupware::calendar::event::writer::{AttendeeLimit, ItipMode};
 use jiff::Timestamp;
 
 pub(crate) type TaskWriter<'x> = CalendarWriter<'x, TaskFieldSet>;
@@ -44,7 +44,7 @@ impl CalendarWriter<'_, TaskFieldSet> {
         task_list: u32,
         item: &TaskItem<'_>,
     ) -> trc::Result<Result<ItemId<'static>, ItemError>> {
-        let edit = match TaskEdit::from_item(item) {
+        let edit = match TaskEdit::from_item(item, self.items.request_zone, self.items.zone) {
             Ok(edit) => edit,
             Err(err) => return Ok(Err(edit_error(err))),
         };
@@ -54,7 +54,13 @@ impl CalendarWriter<'_, TaskFieldSet> {
             return Ok(Err(edit_error(err)));
         }
         Ok(self
-            .create_ical(task_list, &uid, ical, ItipMode::Suppress)
+            .create_ical(
+                task_list,
+                &uid,
+                ical,
+                ItipMode::Suppress,
+                AttendeeLimit::Enforced,
+            )
             .await?
             .map(|(id, _)| id))
     }
@@ -65,7 +71,7 @@ impl CalendarWriter<'_, TaskFieldSet> {
         expected_change: Option<u64>,
         changes: &[ItemChange<'_>],
     ) -> trc::Result<Result<ItemId<'static>, ItemError>> {
-        let mut edit = TaskEdit::default();
+        let mut edit = TaskEdit::new(self.items.request_zone, self.items.zone);
         for change in changes {
             if let Err(err) = edit.change(change) {
                 return Ok(Err(edit_error(err)));
@@ -74,29 +80,41 @@ impl CalendarWriter<'_, TaskFieldSet> {
         let options = self.items.options();
         let mut split = None;
         let committed = self
-            .commit_ical(task, expected_change, ItipMode::Suppress, |ical| {
-                let recurring = is_open_recurring_todo(ical);
-                edit.apply(ical, &options).map_err(edit_error)?;
-                split = None;
-                if let Some(at) = recurring.then(|| todo_completed_at(ical)).flatten() {
-                    let uid = new_uid();
-                    let copy = completed_copy(ical, at, &uid);
-                    if let Advance::Next(_) = advance_recurring_todo(ical, at) {
-                        if !self.may_create(task.container, &copy) {
-                            return Err(ItemError::AccessDenied);
+            .commit_ical(
+                task,
+                expected_change,
+                ItipMode::Suppress,
+                AttendeeLimit::Enforced,
+                |ical| {
+                    let recurring = is_open_recurring_todo(ical);
+                    edit.apply(ical, &options).map_err(edit_error)?;
+                    split = None;
+                    if let Some(at) = recurring.then(|| todo_completed_at(ical)).flatten() {
+                        let uid = new_uid();
+                        let copy = completed_copy(ical, at, &uid);
+                        if let Advance::Next(_) = advance_recurring_todo(ical, at) {
+                            if !self.may_create(task.container, &copy) {
+                                return Err(ItemError::AccessDenied);
+                            }
+                            split = Some((uid, copy));
                         }
-                        split = Some((uid, copy));
                     }
-                }
-                Ok(())
-            })
+                    Ok(())
+                },
+            )
             .await?;
         if let Err(err) = committed {
             return Ok(Err(err));
         }
         match split {
             Some((uid, copy)) => Ok(self
-                .create_ical(task.container, &uid, copy, ItipMode::Suppress)
+                .create_ical(
+                    task.container,
+                    &uid,
+                    copy,
+                    ItipMode::Suppress,
+                    AttendeeLimit::Ignored,
+                )
                 .await?
                 .map(|(id, _)| id)),
             None => {

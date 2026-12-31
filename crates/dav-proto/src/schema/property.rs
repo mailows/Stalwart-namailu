@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
  * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
  */
@@ -7,7 +7,10 @@
 use super::{
     Collation, Namespace,
     request::DavPropertyValue,
-    response::{Ace, AclRestrictions, Href, List, Response, SupportedPrivilege},
+    response::{
+        Ace, AclRestrictions, CalendarUserAddresses, EmailAddress, Href, List, RenderedResponse,
+        SupportedPrivilege,
+    },
 };
 use crate::{Depth, Timeout};
 use calcard::{
@@ -52,12 +55,9 @@ pub enum WebDavProperty {
     SupportedLock,
     SupportedReportSet,
     CurrentUserPrincipal,
-    // Quota properties
     QuotaAvailableBytes,
     QuotaUsedBytes,
-    // Sync properties
     SyncToken,
-    // ACL properties (all protected)
     Owner,
     Group,
     SupportedPrivilegeSet,
@@ -66,7 +66,6 @@ pub enum WebDavProperty {
     AclRestrictions,
     InheritedAclSet,
     PrincipalCollectionSet,
-    // Apple proprietary properties
     GetCTag,
 }
 
@@ -155,6 +154,7 @@ pub enum PrincipalProperty {
     CalendarUserType,
     ScheduleInboxURL,
     ScheduleOutboxURL,
+    EmailAddressSet,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -197,6 +197,7 @@ pub enum DavValue {
     Timestamp(i64),
     Rfc1123Date(Rfc1123DateTime),
     Uint64(u64),
+    ETag(u64),
     String(String),
     CData(String),
     ResourceTypes(List<ResourceType>),
@@ -210,9 +211,11 @@ pub enum DavValue {
     PrivilegeSet(List<SupportedPrivilege>),
     Privileges(List<Privilege>),
     Href(List<Href>),
+    CalendarUserAddresses(CalendarUserAddresses),
+    EmailAddresses(List<EmailAddress>),
     Acl(List<Ace>),
     AclRestrictions(AclRestrictions),
-    Response(Box<Response>),
+    Response(RenderedResponse),
     Dead(Box<XmlValue<'static>>),
     #[cfg_attr(all(test, stalwart_tests), serde(skip))]
     DeadEncoded(EncodedDavValue),
@@ -474,6 +477,15 @@ impl DavProperty {
                 | DavProperty::WebDav(WebDavProperty::GetContentLength)
                 | DavProperty::WebDav(WebDavProperty::GetContentType)
                 | DavProperty::Dead(_)
+        )
+    }
+
+    pub fn is_quota(&self) -> bool {
+        matches!(
+            self,
+            DavProperty::WebDav(
+                WebDavProperty::QuotaAvailableBytes | WebDavProperty::QuotaUsedBytes
+            )
         )
     }
 }

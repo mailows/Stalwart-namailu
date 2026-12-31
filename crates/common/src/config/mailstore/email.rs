@@ -1,11 +1,11 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
  * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
  */
 
 use crate::{
-    config::mailstore::limits::{EmailLimits, MAX_HEADER_ENTRIES},
+    config::mailstore::limits::{EmailLimits, MAX_HEADER_ENTRIES, MAX_HEADER_SIZE},
     gateway::config::GatewayConfig,
     storage::ObjectQuota,
 };
@@ -192,6 +192,9 @@ impl EmailConfig {
             (StorageQuota::MaxContactCards, address_book.max_contacts),
             (StorageQuota::MaxFiles, file.max_files),
             (StorageQuota::MaxFolders, file.max_folders),
+            (StorageQuota::MaxBookingPages, calendar.max_booking_pages),
+            (StorageQuota::MaxPolls, calendar.max_polls),
+            (StorageQuota::MaxCalendarLinks, calendar.max_calendar_links),
         ] {
             if let Some(max) = max {
                 max_objects.set(item, max as u32);
@@ -322,7 +325,7 @@ impl EmailConfig {
             );
         }
         // SPDX-SnippetBegin
-        // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+        // SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
         // SPDX-License-Identifier: LicenseRef-SEL
         #[cfg(feature = "enterprise")]
         if search.index_telemetry {
@@ -340,6 +343,16 @@ impl EmailConfig {
                 ),
             );
         }
+        let header_size = (email.max_header_size as usize).min(MAX_HEADER_SIZE);
+        if header_size < email.max_header_size as usize {
+            bp.build_warning(
+                ObjectType::Email.singleton(),
+                format!(
+                    "maxHeaderSize {} exceeds the supported maximum, using {header_size}",
+                    email.max_header_size
+                ),
+            );
+        }
 
         EmailConfig {
             default_language: Language::from_iso_639(search.default_language.as_str())
@@ -351,7 +364,7 @@ impl EmailConfig {
                 keywords_per_email: email.max_flags_per_email as usize,
                 keyword_length: email.max_flag_length as usize,
                 header_count,
-                header_size: email.max_header_size as usize,
+                header_size,
             },
             mail_attachments_max_size: email.max_attachment_size as usize,
             mail_max_size: email.max_message_size as usize,

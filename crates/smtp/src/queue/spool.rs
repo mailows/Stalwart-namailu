@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
  * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
  */
@@ -26,7 +26,7 @@ use registry::schema::structs::SpamTrainingSample;
 use registry::types::datetime::UTCDateTime;
 use registry::types::id::ObjectId;
 use registry::types::{EnumImpl, ObjectImpl};
-use smtp_proto::RCPT_NOTIFY_NEVER;
+use smtp_proto::{MAIL_BODY_8BITMIME, MAIL_BODY_BINARYMIME, RCPT_NOTIFY_NEVER};
 use std::borrow::Cow;
 use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr};
@@ -148,7 +148,7 @@ impl SmtpSpool for Server {
                 received_from_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
                 received_via_port: 0,
                 // SPDX-SnippetBegin
-                // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+                // SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
                 // SPDX-License-Identifier: LicenseRef-SEL
                 #[cfg(feature = "enterprise")]
                 tenant_ids: Default::default(),
@@ -281,7 +281,7 @@ impl MessageWrapper {
     }
 
     // SPDX-SnippetBegin
-    // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+    // SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
     // SPDX-License-Identifier: LicenseRef-SEL
     #[cfg(feature = "enterprise")]
     fn tenant_classes(&self) -> impl Iterator<Item = ValueClass> + '_ {
@@ -520,6 +520,9 @@ impl MessageWrapper {
             );
         }
         self.message.metadata = metadata.into_boxed_slice();
+        if !self.has_flag(MAIL_BODY_8BITMIME | MAIL_BODY_BINARYMIME) && !message.is_ascii() {
+            self.message.flags |= MAIL_BODY_8BITMIME;
+        }
 
         // Reserve and write blob
         let mut batch = BatchBuilder::new();
@@ -567,7 +570,7 @@ impl MessageWrapper {
         }
 
         // SPDX-SnippetBegin
-        // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+        // SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
         // SPDX-License-Identifier: LicenseRef-SEL
         #[cfg(feature = "enterprise")]
         self.message.assign_tenants(server, session_id).await;
@@ -595,7 +598,7 @@ impl MessageWrapper {
             self.reject_recipients(&encryption.rejected);
         }
         // SPDX-SnippetBegin
-        // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+        // SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
         // SPDX-License-Identifier: LicenseRef-SEL
         #[cfg(feature = "enterprise")]
         for class in self.tenant_classes() {
@@ -1023,7 +1026,7 @@ impl MessageWrapper {
         }
         self.clear_events(&mut batch, prev_event);
         // SPDX-SnippetBegin
-        // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+        // SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
         // SPDX-License-Identifier: LicenseRef-SEL
         #[cfg(feature = "enterprise")]
         for class in self.tenant_classes() {
@@ -1171,7 +1174,7 @@ impl MessageWrapper {
             batch.clear(self.event_class(queue_name, due));
         }
         // SPDX-SnippetBegin
-        // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+        // SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
         // SPDX-License-Identifier: LicenseRef-SEL
         #[cfg(feature = "enterprise")]
         for class in self.tenant_classes() {

@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
  * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
  */
@@ -236,6 +236,13 @@ impl<'x> Variable<'x> {
             Variable::Array(l) => l,
             v if !v.is_empty() => arena.alloc_slice_copy(&[v]),
             _ => &[],
+        }
+    }
+
+    pub fn any_item(self, matches: impl Fn(Variable<'_>) -> bool) -> bool {
+        match self {
+            Variable::Array(items) => items.iter().any(|item| matches(*item)),
+            item => matches(item),
         }
     }
 

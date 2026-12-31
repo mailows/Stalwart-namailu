@@ -1,23 +1,24 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
- * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
+ * SPDX-License-Identifier: AGPL-3.0-only
  */
 
 use calcard::{
-    common::timezone::ZonedDateTime,
+    common::timezone::{Tz, ZonedDateTime},
     icalendar::{
         ICalendar, ICalendarComponent, ICalendarComponentType, ICalendarProperty, ICalendarStatus,
         ICalendarValue,
     },
 };
 use jiff::{Timestamp, tz::TimeZone};
+use mail_parser::decoders::html::html_to_text;
 
 use super::{
     CLASS_TASK, DEFERRED, PERCENT_COMPLETE, PERCENT_DONE, STATUS_EXTENSION, TASK_BLOB_CAPACITY,
     TASK_COMPLETE, TASK_DATE_COMPLETED, TASK_DEAD_OCCURRENCE, TASK_DUE_DATE, TASK_F_RECURRING,
-    TASK_RECURRENCE, TASK_START_DATE, TASK_STATUS, WAITING, due_of, mapped_recurrence, status,
-    task_anchor,
+    TASK_RECURRENCE, TASK_START_DATE, TASK_STATUS, WAITING, due_of, in_zone, mapped_recurrence,
+    status, task_anchor,
 };
 use crate::{
     convert::{
@@ -29,17 +30,17 @@ use crate::{
             },
             series::{Series, Span},
             to_message::{
-                alarm_fire, file_time, first_text, importance, keywords, other_text, sensitivity,
-                truncate_chars,
+                alarm_fire, description_text, file_time, first_text, html_body, html_description,
+                importance, keywords, other_text, sensitivity, truncate_chars,
             },
         },
         model::{MessageContent, PropBag},
-        tags::{self, KEYWORDS_NAME},
+        tags::{self, KEYWORDS_NAME, native_body},
     },
     mapi::prop::{OwnedPropValue, PropId, PropKey, sets::PS_PUBLIC_STRINGS},
 };
 
-pub(crate) fn task(ical: &ICalendar) -> Result<MessageContent, ConvertError> {
+pub(crate) fn task(ical: &ICalendar, zone: Tz) -> Result<MessageContent, ConvertError> {
     let series =
         Series::of(ical, ICalendarComponentType::VTodo).ok_or(ConvertError::Unsupported)?;
     let main = series
@@ -53,8 +54,14 @@ pub(crate) fn task(ical: &ICalendar) -> Result<MessageContent, ConvertError> {
         text(bag, tags::SUBJECT, subject);
         text(bag, tags::NORMALIZED_SUBJECT, subject);
     }
-    if let Some(body) = first_text(main, &ICalendarProperty::Description) {
-        text(bag, tags::BODY, body);
+    let html = html_description(main);
+    match (description_text(main), html) {
+        (Some(body), _) => text(bag, tags::BODY, body),
+        (None, Some(html)) => text(bag, tags::BODY, html_to_text(html).trim_end()),
+        (None, None) => {}
+    }
+    if let Some(html) = html {
+        html_body(bag, html, native_body::HTML);
     }
     if let Some(level) = main
         .property(&ICalendarProperty::Class)
@@ -77,8 +84,8 @@ pub(crate) fn task(ical: &ICalendar) -> Result<MessageContent, ConvertError> {
         main.property(property)
             .and_then(|entry| series.resolve_first(entry))
     };
-    let start = resolve(&ICalendarProperty::Dtstart);
-    let due = due_of(&series, main);
+    let start = resolve(&ICalendarProperty::Dtstart).map(|start| in_zone(start, zone));
+    let due = due_of(&series, main).map(|due| in_zone(due, zone));
     if let Some(start) = start {
         date_pair(bag, TASK_START_DATE, COMMON_START, start);
     }

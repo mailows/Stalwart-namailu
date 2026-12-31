@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
  * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
  */
@@ -59,7 +59,7 @@ impl<'x> Context<'x> {
         let mut value = Cow::Borrowed("");
         if let Some(header_name) = self.parse_header_name(script, header_name)? {
             let mut meter = self.scan_meter(1);
-            self.find_headers(&[header_name], None, true, &mut meter, |header, _| {
+            self.find_headers([header_name].iter(), None, true, &mut meter, |header, _| {
                 let parsed = header.parse_as(HeaderForm::MessageIds);
                 if let Some(ids) = parsed.value().as_text_list()
                     && ids.len() == 1

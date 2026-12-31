@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
  * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
  */
@@ -22,11 +22,12 @@ use common::{
 };
 use compact_str::{CompactString, ToCompactString};
 use crypto::Protection;
-use groupware::{
-    calendar::itip::{ItipIngest, ItipIngestError, ItipOrigin},
-    scheduling::{ItipError, ItipMessages},
+use groupware::scheduling::{
+    ItipError, ItipMessages,
+    ingest::{ItipIngest, ItipIngestError, ItipOrigin},
 };
 use mail_parser::{HeaderName, Message, MessageParser, MessagePart, thread_name};
+use memchr::memmem;
 use recheck::PendingThread;
 use registry::{
     schema::{
@@ -482,12 +483,6 @@ impl EmailIngest for Server {
         // Check quota
         let start_time = Instant::now();
         let account_id = params.access_token.account_id();
-        // SPDX-SnippetBegin
-        // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
-        // SPDX-License-Identifier: LicenseRef-SEL
-        #[cfg(feature = "enterprise")]
-        let tenant_id = params.access_token.tenant_id();
-        // SPDX-SnippetEnd
         let mut raw_message_len = params.raw_message.len() as u64;
         let account = self.account(account_id).await.caused_by(trc::location!())?;
 
@@ -509,6 +504,12 @@ impl EmailIngest for Server {
                     .ctx(trc::Key::Reason, message),
             );
         }
+        // SPDX-SnippetBegin
+        // SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
+        // SPDX-License-Identifier: LicenseRef-SEL
+        #[cfg(feature = "enterprise")]
+        let tenant_id = account.tenant_id();
+        // SPDX-SnippetEnd
         let limits = &self.core.email.limits;
         if matches!(
             params.source,
@@ -538,7 +539,7 @@ impl EmailIngest for Server {
                 .filter(|container| container.kinds().intersects(MessageData::TRACKED_METADATA));
         }
         // SPDX-SnippetBegin
-        // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+        // SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
         // SPDX-License-Identifier: LicenseRef-SEL
         #[cfg(feature = "enterprise")]
         self.has_available_tenant_quota(
@@ -705,6 +706,7 @@ impl EmailIngest for Server {
                     // Check if the message is a trusted reply to a previous message
                     if is_spam
                         && self.core.spam.trusted_reply
+                        && sender_authentication.is_authenticated()
                         && let Some(thread_id) = thread_result.thread_id
                         && Box::pin(checks::is_trusted_reply(
                             self,
@@ -738,8 +740,7 @@ impl EmailIngest for Server {
                         && let Some(itip_message) = message
                             .root()
                             .parts()
-                            .find(|part| is_itip_part(part))
-                            .and_then(|part| part.text())
+                            .find_map(|part| itip_part_text(&part))
                         && itip_message.len() < self.core.groupware.itip_inbound_max_ical_size
                         && let Some(sender) = itip_sender.get_or_insert_with(resolve_itip_sender)
                         && Box::pin(self.itip_updates_known_event(
@@ -812,82 +813,75 @@ impl EmailIngest for Server {
                     } else {
                         ItipOrigin::Delivery
                     };
-                    for part in message
+                    for itip_message in message
                         .root()
                         .parts()
-                        .filter(|part| is_itip_part(part))
+                        .filter_map(|part| itip_part_text(&part))
                         .take(MAX_ITIP_PARTS)
                     {
-                        if let Some(itip_message) = part.text() {
-                            if itip_message.len() < self.core.groupware.itip_inbound_max_ical_size {
-                                if let Some(sender) =
-                                    itip_sender.get_or_insert_with(resolve_itip_sender)
+                        if itip_message.len() < self.core.groupware.itip_inbound_max_ical_size {
+                            if let Some(sender) =
+                                itip_sender.get_or_insert_with(resolve_itip_sender)
+                            {
+                                let account_info = match &account_info {
+                                    Some(account_info) => account_info,
+                                    None => account_info.insert(
+                                        self.build_account_info(account.clone())
+                                            .await
+                                            .caused_by(trc::location!())?,
+                                    ),
+                                };
+                                match Box::pin(self.itip_ingest(
+                                    account_info,
+                                    sender,
+                                    itip_origin,
+                                    deliver_to,
+                                    &itip_message,
+                                ))
+                                .await
                                 {
-                                    let account_info = match &account_info {
-                                        Some(account_info) => account_info,
-                                        None => account_info.insert(
-                                            self.build_account_info(account.clone())
-                                                .await
-                                                .caused_by(trc::location!())?,
-                                        ),
-                                    };
-                                    match Box::pin(self.itip_ingest(
-                                        account_info,
-                                        sender,
-                                        itip_origin,
-                                        deliver_to,
-                                        &itip_message,
-                                    ))
-                                    .await
-                                    {
-                                        Ok(message) => {
-                                            if let Some(message) = message {
-                                                itip_messages.push(message);
-                                            }
+                                    Ok(message) => {
+                                        if let Some(message) = message {
+                                            itip_messages.push(message);
+                                        }
+                                        trc::event!(
+                                            Calendar(trc::CalendarEvent::ItipMessageReceived),
+                                            SpanId = params.session_id,
+                                            From = CompactString::from(&*sender),
+                                            AccountId = account_id,
+                                        );
+                                    }
+                                    Err(ItipIngestError::Message(itip_error)) => match itip_error {
+                                        ItipError::NothingToSend => (),
+                                        err => {
                                             trc::event!(
-                                                Calendar(trc::CalendarEvent::ItipMessageReceived),
+                                                Calendar(trc::CalendarEvent::ItipMessageError),
                                                 SpanId = params.session_id,
                                                 From = CompactString::from(&*sender),
                                                 AccountId = account_id,
-                                            );
+                                                Details = err.to_compact_string(),
+                                            )
                                         }
-                                        Err(ItipIngestError::Message(itip_error)) => {
-                                            match itip_error {
-                                                ItipError::NothingToSend
-                                                | ItipError::OtherSchedulingAgent => (),
-                                                err => {
-                                                    trc::event!(
-                                                        Calendar(
-                                                            trc::CalendarEvent::ItipMessageError
-                                                        ),
-                                                        SpanId = params.session_id,
-                                                        From = CompactString::from(&*sender),
-                                                        AccountId = account_id,
-                                                        Details = err.to_compact_string(),
-                                                    )
-                                                }
-                                            }
-                                        }
-                                        Err(ItipIngestError::Internal(err)) => {
-                                            trc::error!(err.caused_by(trc::location!()));
-                                        }
+                                    },
+                                    Err(ItipIngestError::Internal(err)) => {
+                                        trc::error!(err.caused_by(trc::location!()));
                                     }
                                 }
-                            } else {
-                                trc::event!(
-                                    Calendar(trc::CalendarEvent::ItipMessageError),
-                                    SpanId = params.session_id,
-                                    From = message
-                                        .from()
-                                        .and_then(|a| a.first())
-                                        .and_then(|a| a.address())
-                                        .map(CompactString::from),
-                                    AccountId = account_id,
-                                    Details = "iMIP message too large",
-                                    Limit = self.core.groupware.itip_inbound_max_ical_size,
-                                    Size = itip_message.len(),
-                                )
                             }
+                        } else {
+                            trc::event!(
+                                Calendar(trc::CalendarEvent::ItipMessageError),
+                                SpanId = params.session_id,
+                                From = message
+                                    .from()
+                                    .and_then(|a| a.first())
+                                    .and_then(|a| a.address())
+                                    .map(CompactString::from),
+                                AccountId = account_id,
+                                Details = "iMIP message too large",
+                                Limit = self.core.groupware.itip_inbound_max_ical_size,
+                                Size = itip_message.len(),
+                            )
                         }
                     }
                 }
@@ -1117,7 +1111,7 @@ impl EmailIngest for Server {
             .with_collection(Collection::Email)
             .create_document(document_slot);
         // SPDX-SnippetBegin
-        // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+        // SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
         // SPDX-License-Identifier: LicenseRef-SEL
         #[cfg(feature = "enterprise")]
         batch
@@ -1145,7 +1139,7 @@ impl EmailIngest for Server {
                     batch,
                     account_id,
                     // SPDX-SnippetBegin
-                    // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+                    // SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
                     // SPDX-License-Identifier: LicenseRef-SEL
                     #[cfg(feature = "enterprise")]
                     tenant_id,
@@ -1597,14 +1591,32 @@ impl From<ThreadInfo<'_>> for SizedSetValue {
 const THREAD_SCAN_WINDOW: usize = 256;
 const MAX_ITIP_PARTS: usize = 4;
 
-fn is_itip_part(part: &MessagePart<'_>) -> bool {
-    part.content_type().is_some_and(|ct| {
-        ct.ctype().eq_ignore_ascii_case("text")
-            && ct
-                .subtype()
-                .is_some_and(|st| st.eq_ignore_ascii_case("calendar"))
-            && ct.has_attribute("method")
-    })
+fn itip_part_text<'x>(part: &MessagePart<'x>) -> Option<Cow<'x, str>> {
+    let ct = part.content_type()?;
+    if !ct.ctype().eq_ignore_ascii_case("text")
+        || !ct
+            .subtype()
+            .is_some_and(|st| st.eq_ignore_ascii_case("calendar"))
+    {
+        return None;
+    }
+    let text = part.text()?;
+    (ct.has_attribute("method") || has_method_property(text.as_bytes())).then_some(text)
+}
+
+fn has_method_property(ical: &[u8]) -> bool {
+    starts_with_method(ical)
+        || [b"\nMETHOD", b"\nmethod"].iter().any(|needle| {
+            memmem::find_iter(ical, needle)
+                .any(|pos| ical.get(pos + 1..).is_some_and(starts_with_method))
+        })
+}
+
+fn starts_with_method(line: &[u8]) -> bool {
+    line.first_chunk::<7>()
+        .is_some_and(|[name @ .., separator]| {
+            matches!(separator, b':' | b';') && name.eq_ignore_ascii_case(b"METHOD")
+        })
 }
 
 pub struct ThreadMerge {

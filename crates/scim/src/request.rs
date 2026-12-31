@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
  * SPDX-License-Identifier: LicenseRef-SEL
  */
@@ -34,6 +34,24 @@ pub trait ScimRequestHandler: Sync + Send {
         session: HttpSessionData,
         access_token: Option<AccessToken>,
     ) -> impl Future<Output = HttpResponse> + Send;
+}
+
+pub trait ScimRequest {
+    fn is_scim_write(&self) -> bool;
+}
+
+impl ScimRequest for HttpRequest {
+    fn is_scim_write(&self) -> bool {
+        match *self.method() {
+            Method::PUT | Method::PATCH | Method::DELETE => true,
+            Method::POST => !self
+                .uri()
+                .path()
+                .trim_end_matches('/')
+                .ends_with(SEARCH_ENDPOINT),
+            _ => false,
+        }
+    }
 }
 
 impl ScimRequestHandler for Server {

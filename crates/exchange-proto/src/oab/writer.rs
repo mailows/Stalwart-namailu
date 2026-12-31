@@ -1,7 +1,7 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
- * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
+ * SPDX-License-Identifier: AGPL-3.0-only
  */
 
 use super::{
@@ -21,7 +21,7 @@ const PROP_REC_LEN: usize = 8;
 const MAX_ONE_BYTE_INT: u32 = 0x7F;
 const INT_COUNT_BASE: u8 = 0x80;
 
-type Truncated = SmallVec<[u32; 4]>;
+type Truncated = SmallVec<u32, 4>;
 
 #[derive(Debug, Clone, Copy)]
 pub struct OabHeader<'x> {

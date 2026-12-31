@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
  * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
  */
@@ -24,6 +24,18 @@ pub struct MetadataPreload {
 pub struct PreloadedContainers {
     pub shared: MetadataContainers,
     pub private: MetadataContainers,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct MetadataCharge {
+    pub owner: u64,
+    pub viewer: u64,
+}
+
+impl MetadataCharge {
+    pub fn is_empty(self) -> bool {
+        self.owner == 0 && self.viewer == 0
+    }
 }
 
 impl MetadataPreload {

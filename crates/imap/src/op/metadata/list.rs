@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
  * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
  */
@@ -36,6 +36,7 @@ impl ListMetadataTarget {
         account_id: u32,
         mailbox_id: u32,
         mailbox: &MailboxCache,
+        role: SpecialUse,
         access_token: &AccessToken,
     ) -> Option<Self> {
         let rights = mailbox_rights(access_token, account_id, mailbox);
@@ -47,7 +48,7 @@ impl ListMetadataTarget {
                 account_id,
                 mailbox_id,
                 kinds: mailbox.metadata_kinds,
-                role: mailbox.role,
+                role,
             })
     }
 }

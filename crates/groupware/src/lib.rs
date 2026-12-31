@@ -1,12 +1,18 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
  * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
  */
 
 #![warn(clippy::large_futures)]
 
-use calcard::common::timezone::Tz;
+use calcard::{
+    common::timezone::Tz,
+    icalendar::{
+        ICalendar, ICalendarComponent, ICalendarEntry, ICalendarParameter, ICalendarParameterValue,
+    },
+    vcard::{VCard, VCardVersion},
+};
 pub use common::storage::dav::RFC_3986;
 use common::{GroupwareResources, Server};
 use percent_encoding::percent_decode_str;
@@ -17,7 +23,7 @@ use types::{
 };
 
 // SPDX-SnippetBegin
-// SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+// SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
 // SPDX-License-Identifier: LicenseRef-SEL
 #[cfg(feature = "enterprise")]
 pub(crate) mod archive;
@@ -27,7 +33,10 @@ pub mod calendar;
 pub mod contact;
 pub mod file;
 pub mod metadata;
+pub mod removal;
 pub mod scheduling;
+pub mod transfer;
+pub mod write;
 
 pub const METADATA_KINDS: MetadataKinds = MetadataKinds::JMAP.union(MetadataKinds::DAV);
 
@@ -50,7 +59,7 @@ impl Disposal {
     #[cfg_attr(not(feature = "enterprise"), allow(unused_variables))]
     pub fn retention(self, server: &Server, collection: Collection) -> Option<Duration> {
         // SPDX-SnippetBegin
-        // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+        // SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
         // SPDX-License-Identifier: LicenseRef-SEL
         #[cfg(feature = "enterprise")]
         if self == Disposal::Archive {
@@ -71,13 +80,35 @@ impl std::fmt::Write for SizeWriter {
 }
 
 impl SizeWriter {
-    pub fn ical(ical: &calcard::icalendar::ICalendar) -> usize {
+    pub fn ical(ical: &ICalendar) -> usize {
         let mut writer = SizeWriter(0);
         let _ = ical.write_to(&mut writer);
         writer.0
     }
 
-    pub fn vcard(vcard: &calcard::vcard::VCard, version: calcard::vcard::VCardVersion) -> usize {
+    pub fn ical_component(component: &ICalendarComponent) -> usize {
+        "BEGIN:\r\nEND:\r\n".len()
+            + 2 * component.component_type.as_str().len()
+            + SizeWriter::ical_entries(&component.entries)
+    }
+
+    pub fn ical_parameter(parameter: &ICalendarParameter) -> usize {
+        let value_size = match &parameter.value {
+            ICalendarParameterValue::Uri(uri) => uri.size(),
+            value => value.as_text().map_or(0, str::len),
+        };
+        ";=".len() + parameter.name.as_str().len() + value_size
+    }
+
+    pub fn ical_entries(entries: &[ICalendarEntry]) -> usize {
+        let mut writer = SizeWriter(0);
+        for entry in entries {
+            let _ = entry.write_to(&mut writer);
+        }
+        writer.0
+    }
+
+    pub fn vcard(vcard: &VCard, version: VCardVersion) -> usize {
         let mut writer = SizeWriter(0);
         let _ = vcard.write_to(&mut writer, version);
         writer.0
@@ -262,6 +293,15 @@ pub fn decode_mailto_address(value: &str) -> Cow<'_, str> {
         }
         _ => Cow::Borrowed(value),
     }
+}
+
+pub fn is_same_mailbox(calendar_address: &str, email: &str) -> bool {
+    let calendar_address = calendar_address.trim();
+    calendar_address.eq_ignore_ascii_case(email)
+        || (calendar_address.contains('%')
+            && percent_decode_str(calendar_address)
+                .decode_utf8()
+                .is_ok_and(|decoded| decoded.eq_ignore_ascii_case(email)))
 }
 
 pub fn extract_addr_spec(value: &str) -> Option<&str> {

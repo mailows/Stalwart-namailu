@@ -1,7 +1,7 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
- * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
+ * SPDX-License-Identifier: AGPL-3.0-only
  */
 
 use super::{
@@ -21,9 +21,15 @@ use crate::{
     access::{WriteOp, allows_write},
     eas::{
         context::{EasContext, EasDataKind},
-        convert::{body::BodyChoice, email::NATIVE_PLAIN},
+        convert::{
+            body::BodyChoice,
+            email::{NATIVE_HTML, NATIVE_PLAIN},
+            event_attachment::EventItem,
+        },
     },
-    folders::{ContainerClass, ExchangeFolders, FolderNode, FolderTree, FolderWrites},
+    folders::{
+        ContainerClass, ExchangeFolders, FolderNode, FolderTree, FolderWrites, shared::FolderOwner,
+    },
     identity::org_dn,
     store::{
         FolderKind, FolderRef,
@@ -31,6 +37,7 @@ use crate::{
     },
 };
 use calcard::{
+    common::timezone::Tz,
     icalendar::{ICalendar, ICalendarComponentType},
     vcard::{VCard, VCardProperty, VCardValue},
 };
@@ -124,6 +131,7 @@ pub struct GroupwareProbes {
 
 pub struct GroupwareItem {
     pub document_id: u32,
+    pub container: u32,
     pub size: u32,
     kind: GroupwareKind,
     content: ItemContent,
@@ -136,10 +144,13 @@ enum ItemContent {
 }
 
 pub struct RenderContext {
+    pub account_id: u32,
+    pub owner: FolderOwner,
     pub addresses: Box<[String]>,
     pub name: Box<str>,
     pub org: OrgDn,
     pub version: ProtocolVersion,
+    pub zone: Tz,
 }
 
 impl GroupwareKind {
@@ -286,7 +297,7 @@ impl GroupwareItem {
             (ItemContent::Event(ical), GroupwareKind::Calendar) => {
                 let event = event_to_eas(ical, &context.addresses, context.version)?;
                 let mut calendar = event.calendar;
-                if calendar.organizer_email.is_none() {
+                if calendar.organizer_email.is_none() && context.owner == FolderOwner::Own {
                     calendar.organizer_email = context
                         .addresses
                         .first()
@@ -302,7 +313,13 @@ impl GroupwareItem {
                 {
                     calendar.organizer_name = Some(Cow::Borrowed(&context.name));
                 }
-                calendar.body = event.description.map(|text| self.body.render_text(text));
+                calendar.body = (event.description.is_some() || event.description_html.is_some())
+                    .then(|| {
+                        self.body.render_body(
+                            event.description.unwrap_or_default(),
+                            event.description_html,
+                        )
+                    });
                 if let Some(exceptions) = &mut calendar.exceptions {
                     for (position, text) in event.exception_bodies {
                         if let Some(exception) = exceptions.0.get_mut(position) {
@@ -310,13 +327,35 @@ impl GroupwareItem {
                         }
                     }
                 }
-                calendar.native_body_type = calendar.body.is_some().then_some(NATIVE_PLAIN);
+                if context.version >= ProtocolVersion::V160 {
+                    calendar.attachments = EventItem {
+                        account: context.account_id,
+                        container: self.container,
+                        document_id: self.document_id,
+                    }
+                    .attachments(ical);
+                }
+                calendar.native_body_type =
+                    calendar
+                        .body
+                        .is_some()
+                        .then_some(if event.description_html.is_some() {
+                            NATIVE_HTML
+                        } else {
+                            NATIVE_PLAIN
+                        });
                 Some(ApplicationData::Calendar(Box::new(calendar)))
             }
             (ItemContent::Event(ical), GroupwareKind::Tasks) => {
-                let todo = todo_to_eas(ical)?;
+                let todo = todo_to_eas(ical, context.zone)?;
                 let mut task = todo.task;
-                task.body = todo.description.map(|text| self.body.render_text(text));
+                task.body =
+                    (todo.description.is_some() || todo.description_html.is_some()).then(|| {
+                        self.body.render_body(
+                            todo.description.unwrap_or_default(),
+                            todo.description_html,
+                        )
+                    });
                 Some(ApplicationData::Task(Box::new(task)))
             }
             (ItemContent::Card(card), GroupwareKind::Contacts) => {
@@ -347,17 +386,24 @@ impl GroupwareItem {
 
 pub async fn render_context(
     server: &Server,
-    account_id: u32,
-    version: ProtocolVersion,
+    ctx: &EasContext<'_>,
+    tasks: bool,
 ) -> trc::Result<RenderContext> {
-    let account = server.account_info(account_id).await?;
+    let account = server.account_info(ctx.account_id).await?;
     Ok(RenderContext {
+        account_id: ctx.account_id,
+        owner: ctx.owner(),
+        zone: if tasks {
+            ctx.zone(server).await?
+        } else {
+            Tz::UTC
+        },
         name: account
             .description()
             .unwrap_or_else(|| account.name())
             .into(),
         addresses: account.addresses().into(),
-        version,
+        version: ctx.version,
         org: org_dn().ok_or_else(|| {
             trc::StoreEvent::UnexpectedError
                 .into_err()
@@ -661,7 +707,7 @@ async fn advance_changes(
     scanned: Option<u64>,
 ) -> trc::Result<u64> {
     let mut starts = match scanned {
-        Some(scanned) => SmallVec::<[u64; 4]>::from_elem(scanned, 1),
+        Some(scanned) => SmallVec::<u64, 4>::from([scanned]),
         None => probes
             .iter()
             .filter(|probe| probe.target.kind.collection() == collection)
@@ -695,6 +741,19 @@ impl GroupwareProbes {
 
     pub fn is_empty(&self) -> bool {
         self.probes.is_empty()
+    }
+
+    pub fn replace(&mut self, index: usize, probe: GroupwareProbe) {
+        if let Some(held) = self.probes.get_mut(index)
+            && held.target == probe.target
+        {
+            let cursor = match probe.target.kind.collection() {
+                SyncCollection::AddressBook => &mut self.contacts,
+                _ => &mut self.calendar,
+            };
+            *cursor = LogCursor::default();
+            *held = probe;
+        }
     }
 
     pub fn clear(&mut self) {
@@ -770,6 +829,7 @@ pub async fn load_item(
     server: &Server,
     account_id: u32,
     kind: GroupwareKind,
+    container: u32,
     document_id: u32,
     body: BodyChoice,
 ) -> trc::Result<Option<GroupwareItem>> {
@@ -801,7 +861,7 @@ pub async fn load_item(
             let event = archive
                 .deserialize::<CalendarEventContent>()
                 .caused_by(trc::location!())?
-                .data
+                .into_unfiltered()
                 .event;
             if !kind.shows(&event) {
                 return Ok(None);
@@ -817,6 +877,7 @@ pub async fn load_item(
     };
     Ok(Some(GroupwareItem {
         document_id,
+        container,
         size,
         kind,
         content,
@@ -847,7 +908,7 @@ pub async fn shows_event(
         &archive
             .deserialize::<CalendarEventContent>()
             .caused_by(trc::location!())?
-            .data
+            .unfiltered()
             .event,
     ))
 }
@@ -1057,6 +1118,7 @@ pub(super) async fn sync_groupware(
         through: writer.bound.through(written_after),
     };
     let client_ids = writer.client_ids;
+    let adjusted = writer.adjusted;
     if writer.wrote {
         resources = server
             .fetch_groupware_resources(ctx.account_id, ctx.account_id, kind.collection())
@@ -1064,7 +1126,8 @@ pub(super) async fn sync_groupware(
     }
     for (index, document_id) in fetches {
         if let Some(document_id) = document_id
-            && let Some(item) = load_item(server, ctx.account_id, kind, document_id, body).await?
+            && let Some(item) =
+                load_item(server, ctx.account_id, kind, folder.id, document_id, body).await?
             && let Some(slot) = result.fetched.get_mut(index)
         {
             *slot = Fetched::Item(Box::new(item));
@@ -1077,6 +1140,8 @@ pub(super) async fn sync_groupware(
     let get_changes = job
         .request
         .is_none_or(|request| request.get_changes.unwrap_or(true));
+    let deferred = &view.pending & &own.documents;
+    view.pending -= &deferred;
     if !initial && (get_changes || !own.documents.is_empty()) {
         let (mut changed, last) = changed_since(
             server.store(),
@@ -1103,9 +1168,13 @@ pub(super) async fn sync_groupware(
             view.queue_changes(&changed);
         }
     }
+    let follow_up = adjusted | deferred;
+    if !follow_up.is_empty() {
+        view.queue_changes(&follow_up);
+    }
 
     let mut loaded = stream::iter(items.iter().filter_map(ServerItem::with_data))
-        .map(|document_id| load_item(server, ctx.account_id, kind, document_id, body))
+        .map(|document_id| load_item(server, ctx.account_id, kind, folder.id, document_id, body))
         .buffered(LOAD_CONCURRENCY);
     for item in &items {
         result.commands.push(match *item {
@@ -1197,7 +1266,7 @@ pub(super) async fn sync_groupware(
         return Ok(Some(result));
     }
     result.sync_key = token;
-    result.render = Some(render_context(server, ctx.account_id, ctx.version).await?);
+    result.render = Some(render_context(server, ctx, kind == GroupwareKind::Tasks).await?);
     Ok(Some(result))
 }
 

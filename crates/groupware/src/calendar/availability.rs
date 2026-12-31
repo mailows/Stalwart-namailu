@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
  * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
  */
@@ -117,7 +117,7 @@ impl DefaultFreeBusy {
         }
 
         // SPDX-SnippetBegin
-        // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+        // SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
         // SPDX-License-Identifier: LicenseRef-SEL
         #[cfg(feature = "enterprise")]
         let granted = server
@@ -144,6 +144,19 @@ impl CalendarAccess {
         match self {
             CalendarAccess::All => true,
             CalendarAccess::Shared(calendar_ids) => calendar_ids.contains(calendar_id),
+        }
+    }
+
+    fn overlaps(&self, other: &CalendarAccess) -> bool {
+        match (self, other) {
+            (CalendarAccess::All, CalendarAccess::All) => true,
+            (CalendarAccess::All, CalendarAccess::Shared(calendar_ids))
+            | (CalendarAccess::Shared(calendar_ids), CalendarAccess::All) => {
+                !calendar_ids.is_empty()
+            }
+            (CalendarAccess::Shared(left), CalendarAccess::Shared(right)) => {
+                !left.is_disjoint(right)
+            }
         }
     }
 }
@@ -182,6 +195,9 @@ impl<'x> AvailabilityCalendars<'x> {
                 true,
             )),
         };
+        if !free_busy.overlaps(&subscribable) {
+            return None;
+        }
         Some(Self::build(
             resources,
             account_id,
@@ -346,12 +362,14 @@ enum Participation {
     None,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum ParticipationStatus {
-    Accepted,
-    Tentative,
     Declined,
+    Delegated,
     Other,
+    NeedsAction,
+    Tentative,
+    Accepted,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -366,6 +384,7 @@ pub struct ComponentBusy {
     status: EventStatus,
     participation: Participation,
     has_attendees: bool,
+    is_owner: bool,
     is_recurrent_or_override: bool,
 }
 
@@ -387,6 +406,7 @@ impl ComponentBusy {
             status: EventStatus::Confirmed,
             participation: Participation::None,
             has_attendees: false,
+            is_owner: false,
             is_recurrent_or_override: false,
         };
 
@@ -412,14 +432,19 @@ impl ComponentBusy {
                     return None;
                 }
                 (ArchivedICalendarProperty::Organizer, Some(value)) => {
-                    if busy.participation == Participation::None && is_principal(value) {
-                        busy.participation = Participation::Organizer;
+                    if is_principal(value) {
+                        busy.is_owner = busy.is_owner
+                            || entry.organizer_is_participant(component.has_stated_owner());
+                        if busy.participation == Participation::None {
+                            busy.participation = Participation::Organizer;
+                        }
                     }
                 }
                 (ArchivedICalendarProperty::Attendee, Some(value)) => {
                     busy.has_attendees = true;
                     if is_principal(value) {
-                        busy.participation = Participation::Attendee(
+                        busy.is_owner = busy.is_owner || entry.is_owner();
+                        let status =
                             match entry.parameters(&ICalendarParameterName::Partstat).next() {
                                 Some(ArchivedICalendarParameterValue::Partstat(
                                     ArchivedICalendarParticipationStatus::Accepted,
@@ -430,9 +455,19 @@ impl ComponentBusy {
                                 Some(ArchivedICalendarParameterValue::Partstat(
                                     ArchivedICalendarParticipationStatus::Declined,
                                 )) => ParticipationStatus::Declined,
+                                Some(ArchivedICalendarParameterValue::Partstat(
+                                    ArchivedICalendarParticipationStatus::Delegated,
+                                )) => ParticipationStatus::Delegated,
+                                None
+                                | Some(ArchivedICalendarParameterValue::Partstat(
+                                    ArchivedICalendarParticipationStatus::NeedsAction,
+                                )) => ParticipationStatus::NeedsAction,
                                 _ => ParticipationStatus::Other,
-                            },
-                        );
+                            };
+                        busy.participation = Participation::Attendee(match busy.participation {
+                            Participation::Attendee(current) => current.max(status),
+                            Participation::Organizer | Participation::None => status,
+                        });
                     }
                 }
                 (
@@ -458,6 +493,26 @@ impl ComponentBusy {
                     ParticipationStatus::Accepted | ParticipationStatus::Tentative
                 )
         )
+    }
+
+    pub fn is_participant(&self) -> bool {
+        self.participation != Participation::None
+    }
+
+    pub fn is_declined_or_delegated(&self) -> bool {
+        matches!(
+            self.participation,
+            Participation::Attendee(ParticipationStatus::Declined | ParticipationStatus::Delegated)
+        )
+    }
+
+    pub fn is_unanswered_owner(&self) -> bool {
+        self.is_owner
+            && self.participation == Participation::Attendee(ParticipationStatus::NeedsAction)
+    }
+
+    pub fn is_confirmed(&self) -> bool {
+        self.status == EventStatus::Confirmed
     }
 
     pub fn is_recurrent_or_override(&self) -> bool {

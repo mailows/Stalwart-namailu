@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
  * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
  */
@@ -12,6 +12,7 @@ pub mod crypto;
 pub mod grant;
 pub mod introspect;
 pub mod oidc;
+pub mod pages;
 pub mod registration;
 pub mod scope;
 pub mod token;
@@ -63,7 +64,6 @@ pub enum GrantType {
     LiveTracing,
     LiveMetrics,
     LiveDelivery,
-    Rsvp,
 }
 
 impl GrantType {
@@ -74,7 +74,6 @@ impl GrantType {
             GrantType::LiveTracing => "live_tracing",
             GrantType::LiveMetrics => "live_metrics",
             GrantType::LiveDelivery => "live_delivery",
-            GrantType::Rsvp => "rsvp",
         }
     }
 
@@ -85,7 +84,6 @@ impl GrantType {
             GrantType::LiveTracing => 2,
             GrantType::LiveMetrics => 3,
             GrantType::LiveDelivery => 4,
-            GrantType::Rsvp => 5,
         }
     }
 
@@ -96,7 +94,6 @@ impl GrantType {
             2 => Some(GrantType::LiveTracing),
             3 => Some(GrantType::LiveMetrics),
             4 => Some(GrantType::LiveDelivery),
-            5 => Some(GrantType::Rsvp),
             _ => None,
         }
     }

@@ -1,7 +1,7 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
- * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
+ * SPDX-License-Identifier: AGPL-3.0-only
  */
 
 use super::Contacts;
@@ -10,7 +10,7 @@ use crate::{
     ews::{
         directory::ROUTING_SMTP,
         groupware::{
-            change_id_of, contact_content,
+            StoredState, change_id_of, contact_content,
             items::{GroupwareRef, LoadedItem},
         },
         item::ItemError,
@@ -76,9 +76,12 @@ impl Contacts {
             loaded: LoadedItem {
                 item,
                 change_id: change_id_of(archive.version),
+                size: StoredState::of(Collection::ContactCard, &archive)?.size,
                 content: Some(content),
+                ownership: None,
                 occurrences: None,
                 mime: None,
+                files: Vec::new(),
             },
             card,
         }))

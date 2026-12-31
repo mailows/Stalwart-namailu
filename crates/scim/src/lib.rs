@@ -1,8 +1,10 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
  * SPDX-License-Identifier: LicenseRef-SEL
  */
+
+#![recursion_limit = "256"]
 
 #[cfg(feature = "enterprise")]
 pub mod auth;

@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
  * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
  */
@@ -223,6 +223,26 @@ impl Error {
     #[inline(always)]
     pub fn is_assertion_failure(&self) -> bool {
         self.0.inner == EventType::Store(StoreEvent::AssertValueFailed)
+    }
+
+    #[cold]
+    pub fn after_commits(self, stored_commits: usize) -> Self {
+        if stored_commits > 0 {
+            self.ctx(Key::Total, stored_commits)
+        } else {
+            self
+        }
+    }
+
+    pub fn is_partial_write(&self) -> bool {
+        self.stored_commits() > 0
+    }
+
+    pub fn stored_commits(&self) -> usize {
+        match self.0.inner {
+            EventType::Store(_) => self.value_as_uint(Key::Total).unwrap_or(0) as usize,
+            _ => 0,
+        }
     }
 
     pub fn key(&self, key: Key) -> Option<&Value> {

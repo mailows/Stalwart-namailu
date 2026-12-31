@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
  * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
  */
@@ -140,6 +140,29 @@ pub enum Modification {
     Quarantine {
         reason: String,
     },
+}
+
+impl Modification {
+    pub fn is_body(&self) -> bool {
+        matches!(self, Modification::ReplaceBody { .. })
+    }
+}
+
+pub(crate) trait MergeModifications {
+    fn merge(&mut self, modifications: Vec<Modification>);
+}
+
+impl MergeModifications for Vec<Modification> {
+    fn merge(&mut self, modifications: Vec<Modification>) {
+        if self.is_empty() {
+            *self = modifications;
+            return;
+        }
+        if modifications.iter().any(Modification::is_body) {
+            self.retain(|modification| !modification.is_body());
+        }
+        self.extend(modifications);
+    }
 }
 
 #[derive(Debug)]

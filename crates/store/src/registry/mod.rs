@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
  * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
  */
@@ -23,7 +23,7 @@ use registry::{
     types::{EnumImpl, ObjectImpl, id::ObjectId},
 };
 // SPDX-SnippetBegin
-// SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+// SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
 // SPDX-License-Identifier: LicenseRef-SEL
 #[cfg(feature = "enterprise")]
 use registry::schema::structs::{ArchivedItem, Metric, Trace};
@@ -69,7 +69,7 @@ pub struct RegistryPage<T> {
     pub position: Option<usize>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct RegistryFilter {
     pub property: Property,
     pub op: RegistryFilterOp,
@@ -93,7 +93,7 @@ pub enum RegistryFilterOp {
     TextMatch,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum RegistryFilterValue {
     String(String),
     Bytes(Vec<u8>),
@@ -149,7 +149,7 @@ impl Deserialize for SpamTrainingSample {
 }
 
 // SPDX-SnippetBegin
-// SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+// SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
 // SPDX-License-Identifier: LicenseRef-SEL
 #[cfg(feature = "enterprise")]
 impl Deserialize for ArchivedItem {
@@ -236,7 +236,7 @@ impl Deserialize for ObjectIdVersioned {
 }
 
 // SPDX-SnippetBegin
-// SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+// SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
 // SPDX-License-Identifier: LicenseRef-SEL
 #[cfg(feature = "enterprise")]
 impl Deserialize for Trace {

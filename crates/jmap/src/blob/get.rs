@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
  * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
  */
@@ -83,7 +83,7 @@ impl BlobOperations for Server {
                 for property in &properties {
                     let mut property = property.clone();
                     let value: Value<'static, BlobProperty, BlobValue> = match &property {
-                        BlobProperty::Id => Value::Element(BlobValue::BlobId(blob_id.clone())),
+                        BlobProperty::Id => Value::Element(blob_id.clone().into()),
                         BlobProperty::Size => bytes.len().into(),
                         BlobProperty::Digest(digest) => match digest {
                             DigestProperty::Sha => {

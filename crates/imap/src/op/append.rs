@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
  * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
  */
@@ -11,11 +11,14 @@ use common::{
 };
 use email::{
     mailbox::JUNK_ID,
-    message::ingest::{
-        IngestEmail, IngestSource, IngestedEmail,
-        group::{IngestGroup, ThreadKey},
-        recheck::ThreadRecheck,
-        strip_untrusted_ingest_headers,
+    message::{
+        crlf::CrlfConversion,
+        ingest::{
+            IngestEmail, IngestSource, IngestedEmail,
+            group::{IngestGroup, ThreadKey},
+            recheck::ThreadRecheck,
+            strip_untrusted_ingest_headers,
+        },
     },
 };
 use imap_proto::{
@@ -185,11 +188,15 @@ impl<T: SessionStream> SessionData<T> {
         let limits = &self.server.core.email.limits;
         let grouping = arguments.messages.len() > 1;
         let mut group = IngestGroup::with_max_emails(arguments.messages.len());
-        for message in arguments.messages {
+        for mut message in arguments.messages {
+            if let Some(conversion) = CrlfConversion::required_for(&message.message) {
+                message.message = conversion.convert(&message.message);
+            }
             // naMailu fork: server-owned verdict headers cannot come from the client.
-            let sanitized = strip_untrusted_ingest_headers(&message.message);
-            let raw_message: &[u8] = sanitized.as_deref().unwrap_or(&message.message);
-            let parsed = MessageParser::new().parse(raw_message);
+            if let Some(sanitized) = strip_untrusted_ingest_headers(&message.message) {
+                message.message = sanitized;
+            }
+            let parsed = MessageParser::new().parse(&message.message);
             if let Some(parsed) = &parsed
                 && let Err(err) = limits.validate_header_section(parsed)
             {
@@ -216,7 +223,7 @@ impl<T: SessionStream> SessionData<T> {
                 Some(parsed) if grouping => ThreadKey::new(parsed),
                 _ => ThreadKey::default(),
             };
-            if group.must_flush_before(raw_message.len()) {
+            if group.must_flush_before(message.message.len()) {
                 match group.flush(&self.server).await {
                     Ok(emails) => appended(
                         emails,
@@ -233,7 +240,7 @@ impl<T: SessionStream> SessionData<T> {
                 .ingest(
                     &self.server,
                     IngestEmail {
-                        raw_message,
+                        raw_message: &message.message,
                         message: parsed.as_ref(),
                         blob_hash: None,
                         access_token: &access_token,
@@ -340,7 +347,7 @@ fn appended(
 
 fn append_error(err: trc::Error) -> trc::Error {
     // SPDX-SnippetBegin
-    // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+    // SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
     // SPDX-License-Identifier: LicenseRef-SEL
     #[cfg(feature = "enterprise")]
     let is_tenant_quota = err.matches(trc::EventType::Limit(trc::LimitEvent::TenantQuota));

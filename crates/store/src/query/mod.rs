@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
  * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
  */
@@ -7,7 +7,26 @@
 pub mod acl;
 pub mod log;
 
-use crate::{Fetch, IterateParams, Key};
+use crate::Key;
+
+pub const ITERATE_BATCH_GROWTH: u32 = 4;
+
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub(crate) enum Fetch {
+    #[default]
+    All,
+    Expect(u32),
+    Limit(u32),
+}
+
+#[derive(Clone)]
+pub struct IterateParams<T: Key> {
+    pub(crate) begin: T,
+    pub(crate) end: T,
+    pub(crate) ascending: bool,
+    pub(crate) values: bool,
+    pub(crate) fetch: Fetch,
+}
 
 impl<T: Key> IterateParams<T> {
     pub fn new(begin: T, end: T) -> Self {

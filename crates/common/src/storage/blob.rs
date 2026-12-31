@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
  * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
  */
@@ -59,6 +59,17 @@ impl FetchedBlob {
         bytes.extend_from_slice(replacement);
         bytes.extend_from_slice(self.bytes.get(prefix_len..).unwrap_or_default());
         self.bytes = bytes;
+        self.reservation.shrink_to(self.bytes.capacity() as u64);
+        Ok(())
+    }
+
+    pub fn try_replace_with(
+        &mut self,
+        len: usize,
+        replace: impl FnOnce(&[u8]) -> Vec<u8>,
+    ) -> trc::Result<()> {
+        self.try_reserve_extra(len)?;
+        self.bytes = replace(&self.bytes);
         self.reservation.shrink_to(self.bytes.capacity() as u64);
         Ok(())
     }

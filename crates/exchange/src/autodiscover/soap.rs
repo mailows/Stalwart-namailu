@@ -1,7 +1,7 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
- * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
+ * SPDX-License-Identifier: AGPL-3.0-only
  */
 
 use super::{
@@ -74,7 +74,7 @@ impl SoapAutodiscover for Server {
             }
             (request, Some(access_token)) => (request, access_token),
             (_, None) => {
-                return Err(trc::AuthEvent::Failed
+                return Err(trc::AuthEvent::CredentialsRequired
                     .into_err()
                     .details("Autodiscover requires authentication."));
             }
@@ -354,8 +354,6 @@ pub(super) fn supported_schemas(max: ExchangeVersion) -> String {
 fn is_internal_version(version: ExchangeVersion) -> bool {
     matches!(
         version,
-        ExchangeVersion::Exchange2009
-            | ExchangeVersion::Exchange2012
-            | ExchangeVersion::Exchange2015
+        ExchangeVersion::Exchange2012 | ExchangeVersion::Exchange2015
     )
 }

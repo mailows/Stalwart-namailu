@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
  * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
  */
@@ -15,7 +15,7 @@ use crate::{KV_ACME, Server};
 use compact_str::{CompactString, ToCompactString, format_compact};
 use dns_update::DnsRecord;
 use futures::future::try_join_all;
-use rcgen::{CertificateParams, DistinguishedName, KeyPair, PKCS_ECDSA_P256_SHA256};
+use rcgen::{CertificateParams, DistinguishedName, KeyPair, PKCS_ECDSA_P384_SHA384};
 use registry::types::datetime::UTCDateTime;
 use std::collections::BTreeSet;
 use std::net::{Ipv4Addr, Ipv6Addr};
@@ -35,6 +35,7 @@ impl AcmeRequestBuilder {
         server: &Server,
         domain: &str,
         hostnames: &[String],
+        web_key_host: Option<&str>,
     ) -> Vec<String> {
         if hostnames.is_empty() {
             if matches!(
@@ -52,6 +53,9 @@ impl AcmeRequestBuilder {
                     .iter()
                     .map(|hostname| format!("{hostname}.{domain}"))
                     .collect::<BTreeSet<_>>();
+                if let Some(web_key_host) = web_key_host {
+                    domains.insert(web_key_host.to_string());
+                }
 
                 // Add server name if it matches the domain (including the apex itself)
                 if matches_zone(server_name) {
@@ -132,7 +136,7 @@ impl AcmeRequestBuilder {
             Some(pem) => KeyPair::from_pem(&pem).map_err(|err| {
                 AcmeError::Crypto(format!("Failed to load private key for reuse: {}", err))
             })?,
-            None => KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).map_err(|err| {
+            None => KeyPair::generate_for(&PKCS_ECDSA_P384_SHA384).map_err(|err| {
                 AcmeError::Crypto(format!("Failed to generate key pair: {}", err))
             })?,
         };
@@ -321,10 +325,10 @@ impl AcmeRequestBuilder {
                         };
                         let domain = domain.strip_prefix("*.").unwrap_or(&domain);
 
-                        let zone = challenge_zone(&dns_parameters.zone, domain);
+                        let challenge_name = format!("_acme-challenge.{}", domain);
+                        let zone = challenge_zone(&dns_parameters.zone, &challenge_name, domain);
 
                         let proof = self.dns_proof(challenge)?;
-                        let challenge_name = format!("_acme-challenge.{}", domain);
                         dns_parameters
                             .updater
                             .set_rrset(
@@ -566,11 +570,11 @@ impl ParsedCert {
     }
 }
 
-fn challenge_zone<'x>(zone: &'x str, domain: &'x str) -> &'x str {
-    let in_zone = domain
+fn challenge_zone<'x>(zone: &'x str, challenge_name: &str, domain: &'x str) -> &'x str {
+    let in_zone = challenge_name
         .len()
         .checked_sub(zone.len())
-        .and_then(|split| domain.split_at_checked(split))
+        .and_then(|split| challenge_name.split_at_checked(split))
         .is_some_and(|(prefix, suffix)| {
             suffix.eq_ignore_ascii_case(zone) && (prefix.is_empty() || prefix.ends_with('.'))
         });

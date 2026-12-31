@@ -1,7 +1,7 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
- * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
+ * SPDX-License-Identifier: AGPL-3.0-only
  */
 
 use super::{associated::associated_content, parse_ical, parse_vcard};
@@ -19,22 +19,23 @@ use crate::{
         recipient_order::is_recipient_order_entry,
     },
 };
-use calcard::icalendar::ICalendarComponentType;
+use calcard::{common::timezone::Tz, icalendar::ICalendarComponentType};
 use exchange_proto::{
     convert::{
         context::{ConvertOptions, NoDirectory},
-        ical::{EventParts, event_parts_to_message, task_to_message},
+        ical::{EventParts, SendState, event_parts_to_message, task_to_message},
         mime::mime_to_message,
         model::MessageContent,
     },
     ews::{bulk::BulkRecord, types::ids::ItemId},
 };
-use groupware::calendar::write::ItipMode;
+use groupware::calendar::event::writer::{AttendeeLimit, ItipMode};
 use mail_parser::MessageParser;
 
 pub(super) fn native_content(
     record: &BulkRecord<'_>,
     options: &ConvertOptions<'_>,
+    zone: Tz,
 ) -> Result<MessageContent, ItemError> {
     let converted = match record {
         BulkRecord::Email {
@@ -76,12 +77,15 @@ pub(super) fn native_content(
             &parse_ical(ical, &ICalendarComponentType::VEvent)?,
             None,
             EventParts::ALL,
+            SendState::Unrecorded,
             &NoDirectory,
             options,
         ),
-        BulkRecord::Task { ical } => {
-            task_to_message(&parse_ical(ical, &ICalendarComponentType::VTodo)?, options)
-        }
+        BulkRecord::Task { ical } => task_to_message(
+            &parse_ical(ical, &ICalendarComponentType::VTodo)?,
+            options,
+            zone,
+        ),
         BulkRecord::Contact { vcard } => contact_content(&parse_vcard(vcard)?, options),
         BulkRecord::Associated {
             message_class,
@@ -109,7 +113,13 @@ pub(super) async fn create_calendar<F: GroupwareFields>(
         return Ok(Err(ItemError::Forbidden));
     }
     match writer
-        .create_ical(container, &new_uid(), ical, ItipMode::Suppress)
+        .create_ical(
+            container,
+            &new_uid(),
+            ical,
+            ItipMode::Suppress,
+            AttendeeLimit::Ignored,
+        )
         .await?
     {
         Err(ItemError::UidConflict) => {}
@@ -121,7 +131,13 @@ pub(super) async fn create_calendar<F: GroupwareFields>(
     };
     set_event_uid(&mut ical, &new_uid());
     Ok(writer
-        .create_ical(container, &new_uid(), ical, ItipMode::Suppress)
+        .create_ical(
+            container,
+            &new_uid(),
+            ical,
+            ItipMode::Suppress,
+            AttendeeLimit::Ignored,
+        )
         .await?
         .map(|(id, _)| id))
 }
@@ -144,13 +160,19 @@ pub(super) async fn update_calendar<F: GroupwareFields>(
         Err(err) => return Ok(Err(err)),
     };
     Ok(writer
-        .update_ical(item, None, ItipMode::Suppress, |stored| {
-            *stored = match next.take() {
-                Some(ical) => ical,
-                None => parse_ical(text, component)?,
-            };
-            Ok(())
-        })
+        .update_ical(
+            item,
+            None,
+            ItipMode::Suppress,
+            AttendeeLimit::Ignored,
+            |stored| {
+                *stored = match next.take() {
+                    Some(ical) => ical,
+                    None => parse_ical(text, component)?,
+                };
+                Ok(())
+            },
+        )
         .await?
         .map(|(change_id, _)| writer.items.item_id(item, change_id)))
 }

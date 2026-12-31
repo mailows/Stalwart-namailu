@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
  * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
  */
@@ -9,7 +9,7 @@ use sieve::{FunctionMap, runtime::Variable};
 use super::PluginContext;
 
 // SPDX-SnippetBegin
-// SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+// SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
 // SPDX-License-Identifier: LicenseRef-SEL
 #[cfg(feature = "enterprise")]
 use crate::enterprise::ai::{AiCallOptions, AiRequest, OutputSpec};
@@ -30,18 +30,22 @@ pub fn register(plugin_id: u32, fnc_map: &mut FunctionMap) {
 #[cfg_attr(not(feature = "enterprise"), allow(unused_variables))]
 pub async fn exec(ctx: PluginContext<'_>) -> trc::Result<Variable<'static>> {
     // SPDX-SnippetBegin
-    // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+    // SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
     // SPDX-License-Identifier: LicenseRef-SEL
 
     #[cfg(feature = "enterprise")]
-    if let (Variable::String(name), Variable::String(prompt)) =
-        (&ctx.arguments[0], &ctx.arguments[1])
+    if let [
+        Variable::String(name),
+        Variable::String(prompt),
+        temperature,
+        ..,
+    ] = ctx.arguments.as_slice()
     {
         #[cfg(stalwart_tests)]
         if name.as_ref() == "echo-test" {
             return Ok(prompt.to_string().into());
         }
-        let temperature = ctx.arguments[2].to_number_checked().map(|n| match n {
+        let temperature = temperature.to_number_checked().map(|n| match n {
             Number::Integer(n) => (n as f64).clamp(0.0, 1.0) as f32,
             Number::Float(n) => n.clamp(0.0, 1.0) as f32,
         });

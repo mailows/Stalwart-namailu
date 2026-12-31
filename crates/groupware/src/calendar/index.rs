@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
  * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
  */
@@ -15,7 +15,7 @@ use crate::{
         ArchivedCalendarEventNotificationContent, ArchivedChangedBy, CalendarEventContent,
         CalendarEventNotification, CalendarEventNotificationContent, ChangedBy,
         EVENT_FLOATING_START, EVENT_HAS_ALARMS, EVENT_HAS_UNBOUNDED_TODO,
-        EVENT_USES_DEFAULT_ALERTS, EventPreferences, PREF_HAS_ALERTS,
+        EVENT_USES_DEFAULT_ALERTS, EventPreferences, PREF_HAS_ALERTS, event::stage::EventSizeState,
         participants::ArchivedParticipantEntry, privacy::ICalendarPrivacy,
     },
     strip_mailto_scheme,
@@ -30,7 +30,7 @@ use common::storage::{
     dav::PresenceBits,
     index::{
         ArchivedSplitObject, IndexValue, IndexableAndSerializableObject, IndexableObject,
-        SEARCH_HASH_UNCHANGED, SerializableObject, SplitObject, serialize_object,
+        SEARCH_HASH_UNCHANGED, SerializableObject, SplitObject, UniqueClaim, serialize_object,
     },
 };
 use nlp::language::{
@@ -58,6 +58,10 @@ impl IndexableObject for Calendar {
         [
             IndexValue::Acl {
                 value: (&self.acls).into(),
+                name: self
+                    .preferences
+                    .first()
+                    .map_or(self.name.as_str(), |p| p.name.as_str()),
             },
             IndexValue::Quota {
                 used: self.size() as u32,
@@ -84,6 +88,10 @@ impl IndexableObject for &ArchivedCalendar {
                     .map(AclGrant::from)
                     .collect::<Vec<_>>()
                     .into(),
+                name: self
+                    .preferences
+                    .first()
+                    .map_or(self.name.as_str(), |p| p.name.as_str()),
             },
             IndexValue::Quota {
                 used: self.size() as u32,
@@ -129,6 +137,8 @@ impl IndexableObject for CalendarEvent {
                 prefix: None,
             },
             IndexValue::ObjectCount(StorageQuota::MaxCalendarEvents),
+            self.uid_claim(),
+            self.name_claim(),
         ]
         .into_iter()
     }
@@ -174,7 +184,7 @@ impl IndexableAndSerializableObject for CalendarEvent {
 
 impl SplitObject for CalendarEvent {
     type Content = CalendarEventContent;
-    type Context = ();
+    type Context = EventSizeState;
 
     const CONTENT_FIELD: Field = CalendarEventField::Content.field();
 
@@ -205,7 +215,7 @@ impl SplitObject for CalendarEvent {
         self.etag
     }
 
-    fn refresh_from_content(&mut self, content: &CalendarEventContent, _ctx: ()) {
+    fn refresh_from_content(&mut self, content: &CalendarEventContent, size: EventSizeState) {
         self.uid = content
             .data
             .event
@@ -215,7 +225,14 @@ impl SplitObject for CalendarEvent {
         let (start, duration) = content.data.event_range().unwrap_or_default();
         self.start = start;
         self.duration = duration;
-        self.size = SizeWriter::ical(&content.data.event) as u32;
+        match size {
+            EventSizeState::Outdated => self.size = SizeWriter::ical(&content.data.event) as u32,
+            EventSizeState::Current => debug_assert_eq!(
+                self.size,
+                SizeWriter::ical(&content.data.event) as u32,
+                "the event changed after its size was measured"
+            ),
+        }
         if content.data.has_unbounded_todo() {
             self.flags |= EVENT_HAS_UNBOUNDED_TODO;
         } else {
@@ -266,6 +283,8 @@ impl SplitObject for CalendarEvent {
                 prefix: None,
             },
             IndexValue::ObjectCount(StorageQuota::MaxCalendarEvents),
+            self.uid_claim(),
+            self.name_claim(),
         ]
     }
 }
@@ -320,6 +339,8 @@ impl ArchivedSplitObject for ArchivedCalendarEvent {
                 prefix: None,
             },
             IndexValue::ObjectCount(StorageQuota::MaxCalendarEvents),
+            self.uid_claim(),
+            self.name_claim(),
         ]
     }
 
@@ -347,6 +368,8 @@ impl ArchivedSplitObject for ArchivedCalendarEvent {
                 prefix: None,
             },
             IndexValue::ObjectCount(StorageQuota::MaxCalendarEvents),
+            self.uid_claim(),
+            self.name_claim(),
         ]
     }
 }
@@ -758,9 +781,9 @@ impl ArchivedCalendarEventContent {
             .iter()
             .filter(|e| e.component_type.is_scheduling_object())
         {
+            let has_stated_owner = component.has_stated_owner();
             for entry in component.entries.iter() {
-                let is_owner_attendee = matches!(entry.name, ArchivedICalendarProperty::Attendee)
-                    && entry.has_owner_role();
+                let is_owner_attendee = entry.is_owner();
                 let (is_lang, is_keyword, field) = match entry.name {
                     ArchivedICalendarProperty::Summary => (true, false, CalendarSearchField::Title),
                     ArchivedICalendarProperty::Description => {
@@ -769,7 +792,9 @@ impl ArchivedCalendarEventContent {
                     ArchivedICalendarProperty::Location => {
                         (false, false, CalendarSearchField::Location)
                     }
-                    ArchivedICalendarProperty::Organizer => {
+                    ArchivedICalendarProperty::Organizer
+                        if entry.organizer_is_participant(has_stated_owner) =>
+                    {
                         (false, false, CalendarSearchField::Owner)
                     }
                     ArchivedICalendarProperty::Attendee => {
@@ -831,6 +856,44 @@ impl ArchivedCalendarEventContent {
         );
 
         document
+    }
+}
+
+impl CalendarEvent {
+    fn uid_claim(&self) -> IndexValue<'static> {
+        IndexValue::Claim(UniqueClaim::new(
+            CalendarEventField::UidClaim.into(),
+            self.uid.as_bytes(),
+            self.names.iter().map(|name| name.parent_id),
+        ))
+    }
+
+    fn name_claim(&self) -> IndexValue<'static> {
+        IndexValue::Claim(UniqueClaim::per_container(
+            CalendarEventField::NameClaim.into(),
+            self.names
+                .iter()
+                .map(|name| (name.name.as_bytes(), name.parent_id)),
+        ))
+    }
+}
+
+impl ArchivedCalendarEvent {
+    fn uid_claim(&self) -> IndexValue<'static> {
+        IndexValue::Claim(UniqueClaim::new(
+            CalendarEventField::UidClaim.into(),
+            self.uid.as_bytes(),
+            self.names.iter().map(|name| name.parent_id.to_native()),
+        ))
+    }
+
+    fn name_claim(&self) -> IndexValue<'static> {
+        IndexValue::Claim(UniqueClaim::per_container(
+            CalendarEventField::NameClaim.into(),
+            self.names
+                .iter()
+                .map(|name| (name.name.as_bytes(), name.parent_id.to_native())),
+        ))
     }
 }
 

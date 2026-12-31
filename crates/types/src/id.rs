@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
  * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
  */
@@ -8,6 +8,7 @@ use crate::DocumentId;
 use encodify::base32::{STALWART, U64Text};
 use jmap_tools::{Element, Property, Value};
 use std::{ops::Deref, str::FromStr};
+use utils::text::CowStr;
 
 #[derive(
     rkyv::Archive,
@@ -164,7 +165,7 @@ impl<'de> serde::Deserialize<'de> for Id {
     where
         D: serde::Deserializer<'de>,
     {
-        Id::from_str(<&str>::deserialize(deserializer)?)
+        Id::from_str(&CowStr::deserialize(deserializer)?.0)
             .map_err(|_| serde::de::Error::custom("invalid JMAP ID"))
     }
 }

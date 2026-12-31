@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
  * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
  */
@@ -12,7 +12,9 @@ use ahash::AHashSet;
 use registry::{
     schema::{
         enums::Permission,
-        structs::{self, Account, GroupAccount, PermissionsList, ResourceAccount, UserRoles},
+        structs::{
+            self, Account, GroupAccount, PermissionsList, ResourceAccount, UserAccount, UserRoles,
+        },
     },
     types::EnumImpl,
 };
@@ -46,7 +48,7 @@ impl Server {
         permissions: &structs::Permissions,
         role_ids: &[Id],
         // SPDX-SnippetBegin
-        // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+        // SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
         // SPDX-License-Identifier: LicenseRef-SEL
         #[cfg(feature = "enterprise")] tenant_id: Option<u32>,
         // SPDX-SnippetEnd
@@ -69,7 +71,7 @@ impl Server {
         }
 
         // SPDX-SnippetBegin
-        // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+        // SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
         // SPDX-License-Identifier: LicenseRef-SEL
 
         #[cfg(feature = "enterprise")]
@@ -109,6 +111,47 @@ impl Server {
         Ok(permissions)
     }
 
+    pub async fn user_account_permissions(
+        &self,
+        account: &UserAccount,
+    ) -> trc::Result<Permissions> {
+        // SPDX-SnippetBegin
+        // SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
+        // SPDX-License-Identifier: LicenseRef-SEL
+        #[cfg(feature = "enterprise")]
+        let tenant_id = account.member_tenant_id.map(|t| t.id() as u32);
+        // SPDX-SnippetEnd
+        let role_ids = match &account.roles {
+            UserRoles::User => self.core.network.security.default_role_ids_user.as_slice(),
+            // SPDX-SnippetBegin
+            // SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
+            // SPDX-License-Identifier: LicenseRef-SEL
+            #[cfg(feature = "enterprise")]
+            UserRoles::Admin if tenant_id.is_some() => self
+                .core
+                .network
+                .security
+                .default_role_ids_tenant
+                .as_slice(),
+            // SPDX-SnippetEnd
+            UserRoles::Admin => self.core.network.security.default_role_ids_admin.as_slice(),
+            UserRoles::Custom(custom_roles) => custom_roles.role_ids.as_slice(),
+        };
+        // SPDX-SnippetBegin
+        // SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
+        // SPDX-License-Identifier: LicenseRef-SEL
+        #[cfg(feature = "enterprise")]
+        let permissions = self
+            .effective_permissions(&account.permissions, role_ids, tenant_id)
+            .await?;
+        // SPDX-SnippetEnd
+        #[cfg(not(feature = "enterprise"))]
+        let permissions = self
+            .effective_permissions(&account.permissions, role_ids)
+            .await?;
+        Ok(permissions.finalize())
+    }
+
     pub async fn can_set_permissions(
         &self,
         access_token: &AccessToken,
@@ -120,7 +163,7 @@ impl Server {
                 match &account.roles {
                     UserRoles::User => self.core.network.security.default_role_ids_user.as_slice(),
                     // SPDX-SnippetBegin
-                    // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+                    // SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
                     // SPDX-License-Identifier: LicenseRef-SEL
                     #[cfg(feature = "enterprise")]
                     UserRoles::Admin if access_token.tenant_id().is_some() => self
@@ -150,7 +193,7 @@ impl Server {
         };
 
         // SPDX-SnippetBegin
-        // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+        // SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
         // SPDX-License-Identifier: LicenseRef-SEL
         #[cfg(feature = "enterprise")]
         let tenant_id = match account {
@@ -215,7 +258,7 @@ pub struct DefaultPermissions {
     pub user: Vec<Permission>,
     pub group: Vec<Permission>,
     // SPDX-SnippetBegin
-    // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+    // SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
     // SPDX-License-Identifier: LicenseRef-SEL
     #[cfg(feature = "enterprise")]
     pub tenant: Vec<Permission>,
@@ -266,7 +309,7 @@ impl Default for DefaultPermissions {
             user: Default::default(),
             group: Default::default(),
             // SPDX-SnippetBegin
-            // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+            // SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
             // SPDX-License-Identifier: LicenseRef-SEL
             #[cfg(feature = "enterprise")]
             tenant: Default::default(),
@@ -280,14 +323,14 @@ impl Default for DefaultPermissions {
                     default.user.push(permission);
                     default.superuser.push(permission);
                     // SPDX-SnippetBegin
-                    // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+                    // SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
                     // SPDX-License-Identifier: LicenseRef-SEL
                     #[cfg(feature = "enterprise")]
                     default.tenant.push(permission);
                     // SPDX-SnippetEnd
                 }
                 // SPDX-SnippetBegin
-                // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+                // SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
                 // SPDX-License-Identifier: LicenseRef-SEL
                 #[cfg(feature = "enterprise")]
                 Permission::InteractAi => {
@@ -302,13 +345,33 @@ impl Default for DefaultPermissions {
                     default.superuser.push(permission);
                 }
                 // SPDX-SnippetBegin
-                // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+                // SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
                 // SPDX-License-Identifier: LicenseRef-SEL
                 #[cfg(feature = "enterprise")]
                 Permission::LiveMetrics | Permission::LiveTracing => {
                     default.superuser.push(permission);
                 }
                 // SPDX-SnippetEnd
+                Permission::CalendarBookingManageTemplates => {
+                    default.superuser.push(permission);
+                    // SPDX-SnippetBegin
+                    // SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
+                    // SPDX-License-Identifier: LicenseRef-SEL
+                    #[cfg(feature = "enterprise")]
+                    default.tenant.push(permission);
+                    // SPDX-SnippetEnd
+                }
+                Permission::SysVideoProviderGet | Permission::SysVideoProviderQuery => {
+                    default.user.push(permission);
+                    default.group.push(permission);
+                    default.superuser.push(permission);
+                    // SPDX-SnippetBegin
+                    // SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
+                    // SPDX-License-Identifier: LicenseRef-SEL
+                    #[cfg(feature = "enterprise")]
+                    default.tenant.push(permission);
+                    // SPDX-SnippetEnd
+                }
                 Permission::SysSymmetricKeyDestroy => {}
                 Permission::FetchAnyBlob => {
                     default.superuser.push(permission);
@@ -316,7 +379,7 @@ impl Default for DefaultPermissions {
                 Permission::LiveDeliveryTest => {
                     default.superuser.push(permission);
                     // SPDX-SnippetBegin
-                    // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+                    // SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
                     // SPDX-License-Identifier: LicenseRef-SEL
                     #[cfg(feature = "enterprise")]
                     default.tenant.push(permission);
@@ -342,6 +405,9 @@ impl Default for DefaultPermissions {
                         || name.starts_with("sysMailRule")
                         || name.starts_with("sysBlockedSender")
                         || name.starts_with("sysSafeSender")
+                        || name.starts_with("sysBooking")
+                        || name.starts_with("sysPoll")
+                        || name.starts_with("sysCalendarLink")
                         || (name.starts_with("sysSpamTrainingSample") && !name.contains("Create"))
                     {
                         default.user.push(permission);
@@ -365,9 +431,10 @@ impl Default for DefaultPermissions {
                         || name.starts_with("sysExternalReport")
                         || name.starts_with("sysDnsServer")
                         || name.starts_with("sysQueuedMessage")
+                        || name.starts_with("sysVideoProvider")
                     {
                         // SPDX-SnippetBegin
-                        // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+                        // SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
                         // SPDX-License-Identifier: LicenseRef-SEL
                         #[cfg(feature = "enterprise")]
                         default.tenant.push(permission);

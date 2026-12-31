@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
  * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
  */
@@ -80,6 +80,10 @@ pub enum Op {
     },
     InSet {
         src: Src,
+        set: u32,
+    },
+    AnyInSet {
+        list: ExpressionVariable,
         set: u32,
     },
     Test {
@@ -768,8 +772,10 @@ impl<'b> Lowering<'b> {
     fn fuse_call(&mut self, id: u16, index: usize) -> Option<(Op, usize)> {
         match SyncFunction::from_id(id)? {
             SyncFunction::Contains => self
-                .fuse_text(TextOp::Contains, index)
+                .fuse_word(index)
+                .or_else(|| self.fuse_text(TextOp::Contains, index))
                 .or_else(|| self.fuse_membership(index)),
+            SyncFunction::IsIntersect => self.fuse_words(index),
             SyncFunction::StartsWith => self.fuse_text(TextOp::StartsWith, index),
             SyncFunction::EndsWith => self.fuse_text(TextOp::EndsWith, index),
             SyncFunction::ContainsIgnoreCase => {
@@ -797,6 +803,36 @@ impl<'b> Lowering<'b> {
         let (text, src, origin) = self.needle_operand(index)?;
         let needle = self.pools.add_needle(text);
         Some((Op::Text { src, op, needle }, origin))
+    }
+
+    fn fuse_word(&mut self, index: usize) -> Option<(Op, usize)> {
+        let (Some((Op::Var(list), start)), Some((Op::Str(_), origin))) =
+            (self.tail(2), self.tail(1))
+        else {
+            return None;
+        };
+        if !is_word_list(list) || !self.is_clear(start, index) {
+            return None;
+        }
+        let set = self.pools.add_set(Box::new([self.text(origin)?.into()]));
+        self.pop(2);
+        Some((Op::AnyInSet { list, set }, start))
+    }
+
+    fn fuse_words(&mut self, index: usize) -> Option<(Op, usize)> {
+        let (left, start) = self.tail(2)?;
+        let (right, _) = self.tail(1)?;
+        let ((Op::Array(array), Op::Var(list)) | (Op::Var(list), Op::Array(array))) = (left, right)
+        else {
+            return None;
+        };
+        if !is_word_list(list) || !self.is_clear(start, index) {
+            return None;
+        }
+        let items = self.pools.take_string_items(array)?;
+        let set = self.pools.add_set(items);
+        self.pop(2);
+        Some((Op::AnyInSet { list, set }, start))
     }
 
     fn fuse_membership(&mut self, index: usize) -> Option<(Op, usize)> {
@@ -847,6 +883,13 @@ impl<'b> Lowering<'b> {
     }
 }
 
+fn is_word_list(variable: ExpressionVariable) -> bool {
+    matches!(
+        variable,
+        ExpressionVariable::SubjectWords | ExpressionVariable::BodyWords
+    )
+}
+
 fn jump_target(index: usize, pos: u32) -> u32 {
     (index + pos as usize + 1) as u32
 }
@@ -874,7 +917,8 @@ fn stack_effect(op: &Op) -> (usize, usize) {
         | Op::Float(_)
         | Op::Static(_)
         | Op::Str(_)
-        | Op::Array(_) => (0, 1),
+        | Op::Array(_)
+        | Op::AnyInSet { .. } => (0, 1),
         Op::Unary(_) | Op::Regex(_) => (1, 1),
         Op::Binary(_) | Op::Index => (2, 1),
         Op::JmpIf { .. } => (0, 0),

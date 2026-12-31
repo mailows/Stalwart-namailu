@@ -1,7 +1,7 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
- * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
+ * SPDX-License-Identifier: AGPL-3.0-only
  */
 
 use super::{
@@ -24,6 +24,7 @@ use common::{
         FolderTreeKey,
     },
     config::groupware::DISPLAY_NAME_ACCOUNT,
+    storage::dav::canonical_calcard_segment,
 };
 use email::cache::{MessageCacheFetch, mailbox::MailboxCacheAccess};
 use groupware::{
@@ -160,8 +161,20 @@ impl FolderSources {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Placeholders {
+    Listed,
+    Omitted,
+}
+
 pub trait ExchangeFolders: Sync + Send {
     fn exchange_folder_tree(
+        &self,
+        account_id: u32,
+        data_types: Bitmap<DataType>,
+    ) -> impl Future<Output = trc::Result<FolderTree>> + Send;
+
+    fn mapi_folder_tree(
         &self,
         account_id: u32,
         data_types: Bitmap<DataType>,
@@ -204,7 +217,15 @@ impl ExchangeFolders for Server {
             }
             _ => GroupTree::new(
                 Arc::new(
-                    build_folder_tree(self, account_id, data_types, &exchange, sources).await?,
+                    build_folder_tree(
+                        self,
+                        account_id,
+                        data_types,
+                        &exchange,
+                        sources,
+                        Placeholders::Listed,
+                    )
+                    .await?,
                 ),
                 mailboxes,
             ),
@@ -224,7 +245,32 @@ impl ExchangeFolders for Server {
         data_types: Bitmap<DataType>,
     ) -> trc::Result<FolderTree> {
         let (exchange, sources) = FolderSources::load(self, account_id, data_types).await?;
-        build_folder_tree(self, account_id, data_types, &exchange, sources).await
+        build_folder_tree(
+            self,
+            account_id,
+            data_types,
+            &exchange,
+            sources,
+            Placeholders::Listed,
+        )
+        .await
+    }
+
+    async fn mapi_folder_tree(
+        &self,
+        account_id: u32,
+        data_types: Bitmap<DataType>,
+    ) -> trc::Result<FolderTree> {
+        let (exchange, sources) = FolderSources::load(self, account_id, data_types).await?;
+        build_folder_tree(
+            self,
+            account_id,
+            data_types,
+            &exchange,
+            sources,
+            Placeholders::Omitted,
+        )
+        .await
     }
 }
 
@@ -234,6 +280,7 @@ async fn build_folder_tree(
     data_types: Bitmap<DataType>,
     exchange: &ExchangeAccountCache,
     sources: FolderSources,
+    placeholders: Placeholders,
 ) -> trc::Result<FolderTree> {
     let FolderSources {
         mail,
@@ -271,6 +318,7 @@ async fn build_folder_tree(
     if let Some(mail) = &mail {
         let classes = mailbox_classes(server, account_id, exchange).await?;
         push_mailboxes(&mut builder, exchange, mail, &classes);
+        builder.find_plain_archive();
         builder.push_special(SpecialFolder::Outbox, SpecialFolder::IpmSubtree, base);
         let sync_issues = builder.adopt_or_push_special(
             SpecialFolder::SyncIssues,
@@ -282,6 +330,16 @@ async fn build_folder_tree(
         }
         if !builder.has_special(SpecialFolder::Notes) {
             builder.push_special(SpecialFolder::Notes, SpecialFolder::IpmSubtree, base);
+        }
+        if placeholders == Placeholders::Listed {
+            if !builder.has_special(SpecialFolder::Scheduled) {
+                builder.push_special(SpecialFolder::Scheduled, SpecialFolder::IpmSubtree, base);
+            }
+            builder.adopt_or_push_special(
+                SpecialFolder::ConversationHistory,
+                FolderNode::Special(SpecialFolder::IpmSubtree),
+                base,
+            );
         }
     }
     let meta = if want_calendars || want_address_books {
@@ -320,11 +378,9 @@ async fn build_folder_tree(
         .await?;
         version.default_calendar = default_id;
         let groupware = &server.core.groupware;
-        let generated = GeneratedName(
-            groupware
-                .default_calendar_display_name
-                .as_deref()
-                .or(groupware.default_calendar_name.as_deref()),
+        let generated = GeneratedName::new(
+            groupware.default_calendar_display_name.as_deref(),
+            groupware.default_calendar_name.as_deref(),
         );
         push_calendars(&mut builder, exchange, meta, &links, default_id, generated);
         let base = exchange.folder_base.get(1).copied().unwrap_or(base);
@@ -348,13 +404,22 @@ async fn build_folder_tree(
         .await?;
         version.default_address_book = default_id;
         let groupware = &server.core.groupware;
-        let generated = GeneratedName(
-            groupware
-                .default_addressbook_display_name
-                .as_deref()
-                .or(groupware.default_addressbook_name.as_deref()),
+        let generated = GeneratedName::new(
+            groupware.default_addressbook_display_name.as_deref(),
+            groupware.default_addressbook_name.as_deref(),
         );
         push_address_books(&mut builder, exchange, meta, &links, default_id, generated);
+        if placeholders == Placeholders::Listed {
+            builder.push_special_beneath(
+                SpecialFolder::RecipientCache,
+                SpecialFolder::Contacts,
+                exchange
+                    .folder_base
+                    .get(FolderKind::AddressBook as usize)
+                    .copied()
+                    .unwrap_or(base),
+            );
+        }
     }
 
     if mail.is_none() {
@@ -433,6 +498,7 @@ fn push_mailboxes(
             SpecialUse::Junk => Some(SpecialFolder::JunkEmail),
             SpecialUse::Archive => Some(SpecialFolder::Archive),
             SpecialUse::Memos => Some(SpecialFolder::Notes),
+            SpecialUse::Scheduled => Some(SpecialFolder::Scheduled),
             _ => None,
         }
         .filter(|special| !builder.has_special(*special));
@@ -580,7 +646,9 @@ async fn container_meta(
         let address_book = archive
             .unarchive::<AddressBook>()
             .caused_by(trc::location!())?;
-        let name = address_book.preferences(account_id).name.as_str();
+        let name = address_book
+            .preferences(account_id)
+            .map_or("", |preferences| preferences.name.as_str());
         entries.push(ContainerEntry {
             kind: FolderKind::AddressBook as u8,
             id,
@@ -752,7 +820,14 @@ async fn read_archive(
 #[derive(Clone, Copy)]
 struct GeneratedName<'x>(Option<&'x str>);
 
-impl GeneratedName<'_> {
+impl<'x> GeneratedName<'x> {
+    fn new(display_name: Option<&'x str>, href_name: Option<&'x str>) -> Self {
+        GeneratedName(display_name.filter(|name| {
+            name.contains(DISPLAY_NAME_ACCOUNT)
+                || href_name.is_some_and(|href| canonical_calcard_segment(name) == href)
+        }))
+    }
+
     fn matches(self, name: &str) -> bool {
         let Some(base) = self.0 else {
             return false;

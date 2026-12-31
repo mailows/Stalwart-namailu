@@ -1,7 +1,7 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
- * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
+ * SPDX-License-Identifier: AGPL-3.0-only
  */
 
 use super::{
@@ -9,6 +9,7 @@ use super::{
     convert::{
         body::BodyChoice,
         email::{conversation_thread_id, listed_attachments},
+        event_attachment::EventFileRef,
         flag::StoredFlags,
     },
     folder_id::is_listed,
@@ -41,22 +42,25 @@ use ::email::{
 };
 use bytes::Bytes;
 use common::{MessageStoreCache, Server, cache::exchange::ExchangeAccountCache};
-use exchange_proto::eas::{
-    commands::{
-        ItemRange,
-        appdata::{ApplicationData, Blob, base::Body},
-        item_operations::{
-            FetchOptions, FetchProperties, FetchRequest, FetchResult, FileProperties,
-            ItemOperation, ItemOperationResult, ItemOperationsRequest, ItemOperationsResponse,
-            MoveAlways,
+use exchange_proto::{
+    convert::ical::find_event_attachment,
+    eas::{
+        commands::{
+            ItemRange,
+            appdata::{ApplicationData, Blob, base::Body},
+            item_operations::{
+                FetchOptions, FetchProperties, FetchRequest, FetchResult, FileProperties,
+                ItemOperation, ItemOperationResult, ItemOperationsRequest, ItemOperationsResponse,
+                MoveAlways,
+            },
+            sync::SyncOptions,
         },
-        sync::SyncOptions,
+        http::Command,
+        multipart::write_multipart_header,
+        status::{CommonStatus, HttpOutcome, ItemOperationsStatus},
+        types::Class,
+        wbxml::Decoder,
     },
-    http::Command,
-    multipart::write_multipart_header,
-    status::{CommonStatus, HttpOutcome, ItemOperationsStatus},
-    types::Class,
-    wbxml::Decoder,
 };
 use groupware::cache::GroupwareCache;
 use hyper::header::HeaderValue;
@@ -92,6 +96,8 @@ enum Prepared {
     Empty(ItemOperationsStatus),
     Move(ItemOperationsStatus),
 }
+
+const ATTACHMENT_NOT_FOUND: ItemOperationsStatus = ItemOperationsStatus::ATTACHMENT_FETCH_FAILED;
 
 struct Attachment {
     content_type: String,
@@ -164,7 +170,7 @@ impl EasItemOperations for Server {
             }
         };
 
-        let mut accounts: SmallVec<[AccountState<'_, '_>; 2]> = SmallVec::new();
+        let mut accounts: SmallVec<AccountState<'_, '_>, 2> = SmallVec::new();
         let mut budget = FetchBudget(MAX_RESPONSE_BYTES);
         let mut prepared = Vec::with_capacity(request.operations.len());
         for operation in &request.operations {
@@ -249,11 +255,17 @@ impl EasItemOperations for Server {
                 )
                 .await?;
             }
-            if prepared.iter().any(|(owner, prepared)| {
-                *owner == index && matches!(prepared, Prepared::Groupware(_, Ok(_)))
-            }) {
-                account.render =
-                    Some(render_context(self, account.ctx.account_id, ctx.version).await?);
+            let tasks = prepared
+                .iter()
+                .filter_map(|(owner, prepared)| match prepared {
+                    Prepared::Groupware(kind, Ok(_)) if *owner == index => Some(*kind),
+                    _ => None,
+                })
+                .fold(None, |tasks, kind| {
+                    Some(tasks.unwrap_or(false) || kind == GroupwareKind::Tasks)
+                });
+            if let Some(tasks) = tasks {
+                account.render = Some(render_context(self, &account.ctx, tasks).await?);
             }
         }
         let multipart = ctx.params.accept_multipart;
@@ -598,7 +610,7 @@ async fn prepare_groupware_fetch(
         ));
     }
     let body = BodyChoice::select(Some(&mail_options(&fetch.options)), false);
-    let item = load_item(server, ctx.account_id, kind, id.id, body).await?;
+    let item = load_item(server, ctx.account_id, kind, id.container, id.id, body).await?;
     if let Some(item) = &item {
         budget.charge(item.size);
     }
@@ -616,13 +628,15 @@ async fn load_attachment(
     range: Option<ItemRange>,
     budget: &mut FetchBudget,
 ) -> trc::Result<Result<Attachment, ItemOperationsStatus>> {
-    const NOT_FOUND: ItemOperationsStatus = ItemOperationsStatus::ATTACHMENT_FETCH_FAILED;
+    if let Some(file) = EventFileRef::decode(reference, ctx.account_id) {
+        return load_event_attachment(server, ctx, file, range, budget).await;
+    }
     let Some((id, message)) = ctx
         .decode_server_id(reference)
         .filter(|_| ctx.allows(EasDataKind::Mail))
         .and_then(|id| Some((id, cache.email_by_id(&id.container)?)))
     else {
-        return Ok(Err(NOT_FOUND));
+        return Ok(Err(ATTACHMENT_NOT_FOUND));
     };
     if !budget.charge(message.size()) {
         return Ok(Err(ItemOperationsStatus::TOO_LARGE));
@@ -638,60 +652,130 @@ async fn load_attachment(
         .await
         .caused_by(trc::location!())?
     else {
-        return Ok(Err(NOT_FOUND));
+        return Ok(Err(ATTACHMENT_NOT_FOUND));
     };
     let meta = row.unarchive().caused_by(trc::location!())?;
     let Some(part) = listed_attachments(meta.root()).find(|part| part.id() == id.id) else {
-        return Ok(Err(NOT_FOUND));
+        return Ok(Err(ATTACHMENT_NOT_FOUND));
     };
     let Some(blob) = server
         .fetch_blob(&meta.blob_hash(), 0..usize::MAX, Some(meta.size() as u64))
         .await
         .caused_by(trc::location!())?
     else {
-        return Ok(Err(NOT_FOUND));
+        return Ok(Err(ATTACHMENT_NOT_FOUND));
     };
     let headers = row.raw_headers().caused_by(trc::location!())?;
     let raw = meta.raw_message(Some(&headers), &blob);
-    let decoded = part.decoded(&PartSource::Raw(raw));
-    let total = decoded.len();
-    let span = match range {
-        Some(range) => {
-            let start = usize::try_from(range.start).unwrap_or(usize::MAX);
-            let end = usize::try_from(range.end)
-                .unwrap_or(usize::MAX)
-                .saturating_add(1)
-                .min(total);
-            if start >= end {
-                return Ok(Err(ItemOperationsStatus::INVALID_RANGE));
-            }
-            start..end
-        }
-        None => 0..total,
-    };
-    let data = match decoded {
-        Cow::Owned(decoded) => Bytes::from(decoded).slice(span),
-        Cow::Borrowed(decoded) => match decoded.get(span) {
-            Some(data) => Bytes::copy_from_slice(data),
-            None => return Ok(Err(ItemOperationsStatus::INVALID_RANGE)),
-        },
-    };
-    let range = range.map(|range| ItemRange {
-        start: range.start,
-        end: range
-            .start
-            .saturating_add(u32::try_from(data.len()).unwrap_or(u32::MAX))
-            .saturating_sub(1),
-    });
-    Ok(Ok(Attachment {
-        content_type: part.content_type().map_or_else(
-            || DEFAULT_CONTENT_TYPE.to_string(),
-            |ctype| ctype.mime_type().into_owned(),
-        ),
-        data,
-        total,
+    let content_type = part.content_type().map_or_else(
+        || DEFAULT_CONTENT_TYPE.to_string(),
+        |ctype| ctype.mime_type().into_owned(),
+    );
+    Ok(Attachment::ranged(
+        content_type,
+        part.decoded(&PartSource::Raw(raw)),
         range,
-    }))
+    ))
+}
+
+async fn load_event_attachment(
+    server: &Server,
+    ctx: &EasContext<'_>,
+    file: EventFileRef,
+    range: Option<ItemRange>,
+    budget: &mut FetchBudget,
+) -> trc::Result<Result<Attachment, ItemOperationsStatus>> {
+    if !ctx.allows(EasDataKind::Calendar) {
+        return Ok(Err(ATTACHMENT_NOT_FOUND));
+    }
+    let kind = GroupwareKind::Calendar;
+    let resources = server
+        .fetch_groupware_resources(ctx.account_id, ctx.account_id, kind.collection())
+        .await?;
+    let is_member = resources
+        .item_by_id(file.document_id)
+        .is_some_and(|resource| {
+            resource
+                .child_names()
+                .iter()
+                .any(|name| name.parent_id == file.container)
+        });
+    if !is_member {
+        return Ok(Err(ATTACHMENT_NOT_FOUND));
+    }
+    let Some(item) = load_item(
+        server,
+        ctx.account_id,
+        kind,
+        file.container,
+        file.document_id,
+        BodyChoice::select(None, false),
+    )
+    .await?
+    else {
+        return Ok(Err(ATTACHMENT_NOT_FOUND));
+    };
+    if !budget.charge(item.size) {
+        return Ok(Err(ItemOperationsStatus::TOO_LARGE));
+    }
+    let Some(attachment) = item
+        .event()
+        .and_then(|ical| find_event_attachment(ical, file.attachment))
+    else {
+        return Ok(Err(ATTACHMENT_NOT_FOUND));
+    };
+    Ok(Attachment::ranged(
+        attachment
+            .content_type
+            .unwrap_or(DEFAULT_CONTENT_TYPE)
+            .to_string(),
+        Cow::Borrowed(attachment.data),
+        range,
+    ))
+}
+
+impl Attachment {
+    fn ranged(
+        content_type: String,
+        decoded: Cow<'_, [u8]>,
+        range: Option<ItemRange>,
+    ) -> Result<Self, ItemOperationsStatus> {
+        let total = decoded.len();
+        let span = match range {
+            Some(range) => {
+                let start = usize::try_from(range.start).unwrap_or(usize::MAX);
+                let end = usize::try_from(range.end)
+                    .unwrap_or(usize::MAX)
+                    .saturating_add(1)
+                    .min(total);
+                if start >= end {
+                    return Err(ItemOperationsStatus::INVALID_RANGE);
+                }
+                start..end
+            }
+            None => 0..total,
+        };
+        let data = match decoded {
+            Cow::Owned(decoded) => Bytes::from(decoded).slice(span),
+            Cow::Borrowed(decoded) => match decoded.get(span) {
+                Some(data) => Bytes::copy_from_slice(data),
+                None => return Err(ItemOperationsStatus::INVALID_RANGE),
+            },
+        };
+        let range = range.map(|range| ItemRange {
+            start: range.start,
+            end: range
+                .start
+                .saturating_add(u32::try_from(data.len()).unwrap_or(u32::MAX))
+                .saturating_sub(1),
+        });
+        Ok(Attachment {
+            content_type,
+            data,
+            total,
+            range,
+        })
+    }
 }
 
 async fn cached_tree<'t>(
@@ -753,10 +837,10 @@ async fn delete_child_folders(
             .map(|entry| {
                 (
                     entry.node,
-                    stored_subtree(folders, entry.node).collect::<SmallVec<[FolderRef; 4]>>(),
+                    stored_subtree(folders, entry.node).collect::<SmallVec<FolderRef, 4>>(),
                 )
             })
-            .collect::<SmallVec<[(FolderNode, SmallVec<[FolderRef; 4]>); 4]>>()
+            .collect::<SmallVec<(FolderNode, SmallVec<FolderRef, 4>), 4>>()
     };
     let mut complete = true;
     for (child, subtree) in &children {
@@ -953,10 +1037,10 @@ fn operation_owner(ctx: &EasContext<'_>, operation: &ItemOperation<'_>) -> Folde
 async fn account_index<'c, 'x>(
     server: &Server,
     ctx: &'c EasContext<'x>,
-    accounts: &mut SmallVec<[AccountState<'c, 'x>; 2]>,
+    accounts: &mut SmallVec<AccountState<'c, 'x>, 2>,
     owner: FolderOwner,
 ) -> trc::Result<usize> {
-    let position = |accounts: &SmallVec<[AccountState<'c, 'x>; 2]>, account_id: u32| {
+    let position = |accounts: &SmallVec<AccountState<'c, 'x>, 2>, account_id: u32| {
         accounts
             .iter()
             .position(|account| account.ctx.account_id == account_id)

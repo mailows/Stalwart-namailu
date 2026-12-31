@@ -1,19 +1,22 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
- * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
+ * SPDX-License-Identifier: AGPL-3.0-only
  */
 
 mod suggest;
 
 use self::suggest::{Attendee, Suggestions};
 use super::{
-    config::calendar_work_hours,
     context::{EwsCaller, EwsContext},
     directory::LEGACY_DN_MARKER,
     reply::{RESPONSE_CAPACITY, ews_response},
 };
-use crate::{folders::default_container, identity::principal_from_dn};
+use crate::{
+    folders::default_container,
+    identity::principal_from_dn,
+    work_hours::{core_work_hours, year_of},
+};
 use calcard::{
     common::timezone::Tz,
     icalendar::{ArchivedICalendarComponent, ArchivedICalendarProperty, ICalendarProperty},
@@ -51,6 +54,7 @@ use groupware::{
         expand::MAX_UTC_OFFSET,
         identity::ParticipantIdentityAddresses,
         privacy::EventPrivacy,
+        working_hours::MINUTES_PER_DAY,
     },
 };
 use http_proto::HttpResponse;
@@ -75,6 +79,7 @@ const DEFAULT_INTERVAL_MINUTES: i32 = 30;
 const MIN_INTERVAL_MINUTES: i32 = 5;
 const MAX_INTERVAL_MINUTES: i32 = 1440;
 const SECONDS_PER_MINUTE: i64 = 60;
+const DAYS_PER_WEEK: usize = 7;
 const LEVELS: usize = 3;
 const MERGED_FREE: u8 = b'0';
 const NO_VIEW: &str = "FreeBusyViewOptions or SuggestionsViewOptions is required.";
@@ -116,6 +121,7 @@ struct View {
     detail: Detail,
     merged: bool,
     events: bool,
+    hours: bool,
 }
 
 struct Candidate {
@@ -162,7 +168,7 @@ struct Mailbox {
     busy: Vec<Busy>,
     details: Vec<Details>,
     detail: Detail,
-    work_hours: Option<WorkHours>,
+    work_hours: Vec<WorkHours>,
 }
 
 pub(crate) async fn get_user_availability(
@@ -243,13 +249,8 @@ pub(crate) async fn get_user_availability(
                 let target = if limited {
                     Target::refused(&mut results, (ResponseCode::ErrorServerBusy, RATE_LIMITED))
                 } else {
-                    let hours = organizer == Some(account_id);
                     let free_busy = match query {
                         Some((view, window)) => {
-                            let view = View {
-                                events: view.events || (hours && combined.is_some()),
-                                ..view
-                            };
                             let window = combined.unwrap_or(window);
                             Some(push_result(
                                 &mut results,
@@ -264,7 +265,9 @@ pub(crate) async fn get_user_availability(
                             let view = View {
                                 detail: Detail::FreeBusy,
                                 merged: false,
-                                events: hours && query.is_none_or(|(view, _)| !view.events),
+                                events: false,
+                                hours: organizer == Some(account_id)
+                                    && query.is_none_or(|(view, _)| !view.events),
                             };
                             Some(push_result(
                                 &mut results,
@@ -326,7 +329,8 @@ pub(crate) async fn get_user_availability(
                     .into_iter()
                     .flatten()
                     .filter_map(|index| results.get(index)?.as_ref().ok())
-                    .find_map(|mailbox| mailbox.work_hours.as_ref())
+                    .map(|mailbox| mailbox.work_hours.as_slice())
+                    .find(|periods| !periods.is_empty())
             });
         SuggestionsResponse {
             status: Status::success(),
@@ -385,26 +389,31 @@ fn parse_request(
             detail: Detail::FreeBusy,
             merged: true,
             events: false,
+            hours: true,
         },
         FreeBusyViewKind::FreeBusyMerged => View {
             detail: Detail::FreeBusy,
             merged: true,
             events: true,
+            hours: true,
         },
         FreeBusyViewKind::FreeBusy => View {
             detail: Detail::FreeBusy,
             merged: false,
             events: true,
+            hours: true,
         },
         FreeBusyViewKind::Detailed => View {
             detail: Detail::Detailed,
             merged: false,
             events: true,
+            hours: true,
         },
         FreeBusyViewKind::DetailedMerged => View {
             detail: Detail::Detailed,
             merged: true,
             events: true,
+            hours: true,
         },
     };
     let interval = options
@@ -489,7 +498,7 @@ async fn mailbox(
     } else {
         Detail::FreeBusy
     };
-    let default_calendar = if view.events {
+    let default_calendar = if view.hours {
         default_container(
             server,
             account_id,
@@ -510,9 +519,9 @@ async fn mailbox(
                     Bitmap::from_iter([Acl::ReadItems, Acl::SchedulingReadFreeBusy]),
                 ) =>
         {
-            calendar_work_hours(server, account_id, calendar_id).await?
+            core_work_hours(server, account_id, year_of(window.start)).await?
         }
-        _ => None,
+        _ => Vec::new(),
     };
     let candidates_range = TimeRange::new(
         window.start.saturating_sub(MAX_UTC_OFFSET),
@@ -585,7 +594,7 @@ async fn mailbox(
                     return Ok(true);
                 };
                 let event = archive.unarchive::<CalendarEventContent>()?;
-                let all = &event.data.event.components;
+                let all = &event.unfiltered().event.components;
                 components.clear();
                 components.extend(all.iter().map(|component| {
                     ComponentBusy::parse(component, &identities, PrincipalRole::Owner)
@@ -598,7 +607,7 @@ async fn mailbox(
                     return Ok(true);
                 }
                 for expansion in event
-                    .data
+                    .unfiltered()
                     .expand(candidate.calendar.tz, filter, OverlapRule::CalDav)
                     .unwrap_or_default()
                 {
@@ -672,6 +681,7 @@ pub(crate) async fn account_merged_free_busy(
         detail: Detail::FreeBusy,
         merged: true,
         events: false,
+        hours: false,
     };
     Ok(mailbox(server, access_token, account_id, view, window)
         .await?
@@ -697,7 +707,7 @@ async fn target_account(
     let Some(account_id) = account_id else {
         return Ok(None);
     };
-    let query_any = access_token.has_permission(Permission::SysAccountQuery);
+    let query_any = access_token.may_query_any_account();
     if access_token.is_member(account_id) || (query_any && !legacy_dn) {
         return Ok(Some(account_id));
     }
@@ -776,11 +786,11 @@ impl Mailbox {
                 .merged
                 .then(|| Cow::Owned(merged_free_busy(&self.busy, window))),
             calendar_event_array: events.map(List),
-            working_hours: self
-                .work_hours
-                .as_ref()
-                .filter(|_| view.events)
-                .map(working_hours),
+            working_hours: if self.work_hours.is_empty() {
+                (!view.events).then(|| working_hours(&[whole_week()]))
+            } else {
+                Some(working_hours(&self.work_hours))
+            },
         }
     }
 }
@@ -966,24 +976,37 @@ fn floating(local: LocalDateTime) -> DateTime {
     })
 }
 
-fn working_hours(hours: &WorkHours) -> WorkingHours<'static> {
+fn whole_week() -> WorkHours {
+    WorkHours {
+        zone: TzRule::default(),
+        start_minutes: 0,
+        end_minutes: MINUTES_PER_DAY,
+        days: DayOfWeek::ALL.iter().copied().take(DAYS_PER_WEEK).collect(),
+        territory_zone: None,
+    }
+}
+
+fn working_hours(periods: &[WorkHours]) -> WorkingHours<'static> {
+    let zone = periods
+        .first()
+        .map(|period| period.zone)
+        .unwrap_or_default();
     WorkingHours {
         time_zone: SerializableTimeZone {
-            bias: hours.zone.bias,
-            standard_time: Some(zone_time(
-                hours.zone.standard_bias,
-                &hours.zone.standard_date,
-            )),
-            daylight_time: Some(zone_time(
-                hours.zone.daylight_bias,
-                &hours.zone.daylight_date,
-            )),
+            bias: zone.bias,
+            standard_time: Some(zone_time(zone.standard_bias, &zone.standard_date)),
+            daylight_time: Some(zone_time(zone.daylight_bias, &zone.daylight_date)),
         },
-        working_period_array: List(vec![WorkingPeriod {
-            day_of_week: hours.days,
-            start_time_in_minutes: i32::from(hours.start_minutes),
-            end_time_in_minutes: i32::from(hours.end_minutes),
-        }]),
+        working_period_array: List(
+            periods
+                .iter()
+                .map(|period| WorkingPeriod {
+                    day_of_week: period.days,
+                    start_time_in_minutes: i32::from(period.start_minutes),
+                    end_time_in_minutes: i32::from(period.end_minutes),
+                })
+                .collect(),
+        ),
     }
 }
 

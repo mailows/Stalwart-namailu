@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
  * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
  */
@@ -372,6 +372,14 @@ impl<T: SessionStream> Session<T> {
         trc::error!(err.span_id(self.data.session_id));
         self.write(response).await?;
         Err(())
+    }
+
+    pub async fn refresh_authenticated_as(&mut self) -> trc::Result<()> {
+        if let Some(access_token) = &self.data.access_token {
+            let account_info = self.server.account_info(access_token.account_id()).await?;
+            self.data.authenticated_as = Some(account_info);
+        }
+        Ok(())
     }
 
     pub fn authenticated_as(&self) -> Option<&str> {

@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
  * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
  */
@@ -19,7 +19,7 @@ use types::{acl::Acl, collection::Collection, id::Id, special_use::SpecialUse};
 use crate::{
     api::{
         acl::JmapRights,
-        metadata::{MetadataDocuments, MetadataType, ObjectMetadata, select_properties},
+        metadata::{MetadataDocuments, MetadataType, ObjectMetadata},
     },
     changes::state::JmapCacheState,
 };
@@ -41,8 +41,7 @@ impl MailboxGet for Server {
         using: CapabilityIds,
     ) -> trc::Result<GetResponse<Mailbox>> {
         let (ids, not_found_ids) = request.unwrap_ids(self.core.jmap.get_max_objects)?;
-        let (properties, selection) = select_properties(
-            &mut request,
+        let (properties, selection) = request.select_properties(
             &[
                 MailboxProperty::Id,
                 MailboxProperty::Name,

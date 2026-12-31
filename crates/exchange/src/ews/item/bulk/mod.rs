@@ -1,7 +1,7 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
- * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
+ * SPDX-License-Identifier: AGPL-3.0-only
  */
 
 mod associated;
@@ -10,7 +10,9 @@ mod export;
 mod native;
 mod upload;
 
-pub(crate) use associated::{AssociatedId, delete_associated, find_associated, get_associated};
+pub(crate) use associated::{
+    AssociatedId, delete_associated, find_associated, get_associated, open_associated,
+};
 pub(crate) use export::export_items;
 pub(crate) use upload::upload_items;
 

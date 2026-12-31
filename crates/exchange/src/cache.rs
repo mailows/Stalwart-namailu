@@ -1,7 +1,7 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
- * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
+ * SPDX-License-Identifier: AGPL-3.0-only
  */
 
 use crate::store::{
@@ -10,19 +10,21 @@ use crate::store::{
     alias::GroupwareKind,
     category::read_category_table,
     named::{NamedProperties, read_named_properties},
+    object::StoredAlias,
 };
 use ahash::AHashMap;
 use common::{
-    Inner, Server, UpdateLock, Verification,
+    Inner, MessageStoreCache, Server, UpdateLock, Verification,
     cache::{
         LockResult,
         exchange::{
             EXCHANGE_GROUPS, ExchangeAccountCache, ExchangeDevice, FolderKey, GroupwareAliases,
-            GroupwarePlacement, NamedPropertyTable, Placement,
+            GroupwarePlacement, ItemKey, NamedPropertyTable, Placement,
         },
     },
 };
-use std::sync::Arc;
+use email::cache::MessageCacheFetch;
+use std::{cmp::Ordering, sync::Arc};
 use store::{
     query::log::{Change, Changes, Query},
     roaring::RoaringBitmap,
@@ -51,6 +53,7 @@ const CONTAINERS: [Collection; EXCHANGE_GROUPS] = [
     Collection::FileNode,
 ];
 
+const MAX_MAIL_ROUNDS: usize = 3;
 const ALIAS_WEIGHT: u64 = 48;
 const DEVICE_WEIGHT: u64 = 96;
 const FOLDER_WEIGHT: u64 = 32;
@@ -70,6 +73,11 @@ pub trait ExchangeCacheFetch: Sync + Send {
         &self,
         account_id: u32,
     ) -> impl Future<Output = trc::Result<Arc<ExchangeAccountCache>>> + Send;
+
+    fn get_cached_mail(
+        &self,
+        account_id: u32,
+    ) -> impl Future<Output = trc::Result<(Arc<ExchangeAccountCache>, Arc<MessageStoreCache>)>> + Send;
 
     fn build_exchange_cache(
         &self,
@@ -97,6 +105,28 @@ impl ExchangeCacheFetch for Server {
                 Ok(cache)
             }
         }
+    }
+
+    async fn get_cached_mail(
+        &self,
+        account_id: u32,
+    ) -> trc::Result<(Arc<ExchangeAccountCache>, Arc<MessageStoreCache>)> {
+        let mut exchange = self.get_cached_exchange(account_id).await?;
+        let mut messages = self.get_cached_messages(account_id).await?;
+        for _ in 0..MAX_MAIL_ROUNDS {
+            let [seen, ..] = exchange.change_ids;
+            match messages.last_change_id.cmp(&seen) {
+                Ordering::Equal => break,
+                Ordering::Greater => {
+                    if exchange.verification.is_current(&*exchange.update_lock) {
+                        exchange.update_lock.mark_stale();
+                    }
+                    exchange = self.get_cached_exchange(account_id).await?;
+                }
+                Ordering::Less => messages = self.get_messages_at(account_id, seen).await?,
+            }
+        }
+        Ok((exchange, messages))
     }
 
     async fn build_exchange_cache(&self, account_id: u32) -> trc::Result<ExchangeAccountCache> {
@@ -398,14 +428,18 @@ pub(crate) async fn last_change_ids(
 async fn load_aliases(server: &Server, account_id: u32) -> trc::Result<Aliases> {
     let mut aliases = Aliases::default();
     server
-        .exchange_aliases(account_id, |collection, document_id, placement| {
+        .exchange_aliases(account_id, |collection, document_id, alias| {
+            let StoredAlias { placement, replid } = alias;
             if let Some(kind) = GroupwareKind::from_collection(collection) {
                 aliases.groupware.insert(
                     document_id,
-                    GroupwarePlacement {
-                        folder: kind.folder(placement.container),
-                        item: placement.item,
-                    },
+                    GroupwarePlacement::new(
+                        kind.folder(placement.container),
+                        ItemKey {
+                            replid,
+                            item: placement.item,
+                        },
+                    ),
                 );
                 return true;
             }

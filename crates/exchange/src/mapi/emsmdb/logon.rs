@@ -1,7 +1,7 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
- * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
+ * SPDX-License-Identifier: AGPL-3.0-only
  */
 
 use super::{
@@ -75,7 +75,7 @@ const DELEGATE_REPLICA_LIMIT: usize = MAX_FOREIGN_REPLICAS / 2;
 const SECONDS_PER_DAY: i64 = 86_400;
 const ZERO_EID: Eid = Eid::from_le_u64(0);
 const ZERO_REPLID: ReplId = ReplId(0);
-const ZERO_REPL_GUID: ReplGuid = ReplGuid(Guid([0; 16]));
+pub(super) const ZERO_REPL_GUID: ReplGuid = ReplGuid(Guid([0; 16]));
 const ZERO_LONG_TERM_ID: LongTermId = LongTermId {
     gid: Gid {
         guid: ZERO_REPL_GUID,
@@ -172,7 +172,10 @@ impl RopContext<'_, '_> {
         let sync_issues = mail
             && (is_virtual(SpecialFolder::SyncIssues)
                 || SYNC_ISSUES_FOLDERS.into_iter().any(is_virtual));
-        if !tasks && !calendar && !notes && !sync_issues {
+        let archive = mail
+            && tree.special(SpecialFolder::Archive).is_none()
+            && !self.names_archive(mailbox_id, &tree).await;
+        if !tasks && !calendar && !notes && !sync_issues && !archive {
             return Ok(tree);
         }
         let server = self.request.server;
@@ -215,11 +218,41 @@ impl RopContext<'_, '_> {
             );
             created |= written;
         }
+        if archive {
+            let result = server.folder_archive(access_token, mailbox_id).await;
+            let refused = matches!(
+                result,
+                Ok(Err(
+                    FolderWriteError::AlreadyExists(_) | FolderWriteError::OverQuota
+                ))
+            );
+            created |= !refused
+                && special_created(result, mailbox_id, "MAPI logon created no Archive folder");
+        }
         if !created {
             return Ok(tree);
         }
         self.invalidate_mailbox();
         self.folder_tree(mailbox_id).await
+    }
+
+    async fn names_archive(&mut self, mailbox_id: u32, tree: &FolderTree) -> bool {
+        let Some(inbox) = tree.special(SpecialFolder::Inbox) else {
+            return false;
+        };
+        match self.has_archive_choice(mailbox_id, inbox.node, tree).await {
+            Ok(named) => named,
+            Err(err) => {
+                if let RopError::Internal(err) = err {
+                    trc::error!(
+                        err.account_id(mailbox_id)
+                            .details("MAPI logon could not read the archive folder choice")
+                            .caused_by(trc::location!())
+                    );
+                }
+                true
+            }
+        }
     }
 
     pub async fn set_store_properties(
@@ -236,7 +269,7 @@ impl RopContext<'_, '_> {
                 DataType::VacationResponse,
                 WriteOp::Update,
             );
-        let mut problems = SmallVec::<[PropertyProblem; 8]>::new();
+        let mut problems = SmallVec::<PropertyProblem, 8>::new();
         let mut out_of_office = None;
         for (position, (tag, value)) in request.property_values.iter().enumerate() {
             let error = if is_computed_store_prop(tag) {
@@ -447,6 +480,25 @@ impl RopContext<'_, '_> {
         self.respond(rop, index, &LongTermIdFromIdResponse { long_term_id })
     }
 
+    pub(super) async fn register_replica(
+        &mut self,
+        mailbox_id: u32,
+        guid: [u8; 16],
+    ) -> trc::Result<Option<u16>> {
+        let limit = if self.request.access_token.is_account_id(mailbox_id) {
+            MAX_FOREIGN_REPLICAS
+        } else {
+            DELEGATE_REPLICA_LIMIT
+        };
+        let replid = self
+            .request
+            .server
+            .register_exchange_replica(mailbox_id, guid, limit)
+            .await?;
+        self.invalidate_mailbox();
+        Ok(replid)
+    }
+
     pub async fn id_from_long_term_id(
         &mut self,
         rop: &DecodedRop<'_>,
@@ -464,19 +516,14 @@ impl RopContext<'_, '_> {
             let replid = match mailbox.exchange.replica_id(&guid) {
                 Some(replid) => replid,
                 None => {
-                    let (limit, exhausted) = if self.request.access_token.is_account_id(mailbox.id)
-                    {
-                        (MAX_FOREIGN_REPLICAS, ErrorCode::PARAMETER_OVERFLOW)
+                    let exhausted = if self.request.access_token.is_account_id(mailbox.id) {
+                        ErrorCode::PARAMETER_OVERFLOW
                     } else {
-                        (DELEGATE_REPLICA_LIMIT, ErrorCode::NOT_FOUND)
+                        ErrorCode::NOT_FOUND
                     };
-                    let registered = self
-                        .request
-                        .server
-                        .register_exchange_replica(mailbox.id, guid, limit)
-                        .await?;
-                    self.invalidate_mailbox();
-                    registered.ok_or(exhausted)?
+                    self.register_replica(mailbox.id, guid)
+                        .await?
+                        .ok_or(exhausted)?
                 }
             };
             Eid::new(ReplId(replid), gid.counter)

@@ -1,7 +1,7 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
- * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
+ * SPDX-License-Identifier: AGPL-3.0-only
  */
 
 use super::{
@@ -76,7 +76,7 @@ pub struct Decoder<'a> {
     input: &'a [u8],
     pos: usize,
     page: u8,
-    stack: SmallVec<[Tag; 16]>,
+    stack: SmallVec<Tag, 16>,
     pending_end: bool,
     root_seen: bool,
     fragment: bool,

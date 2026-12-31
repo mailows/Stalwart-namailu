@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
  * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
  */
@@ -91,7 +91,7 @@ impl<'s, S: Sink> Canonical<'s, S> {
         }
     }
 
-    pub(crate) fn put_canonical(&mut self, data: &[u8]) {
+    fn put_canonical(&mut self, data: &[u8]) {
         self.sink.put(data);
         if let Some(last) = data.last() {
             self.prev_cr = *last == b'\r';

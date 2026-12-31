@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
  * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
  */
@@ -72,7 +72,7 @@ pub(crate) fn maybe_compress_pickle(input: Vec<u8>) -> Vec<u8> {
         return input;
     };
     *len_slot = body_len.to_le_bytes();
-    match lz4_flex::compress_into(body, compressed) {
+    match lz4_flex::block::compress_into(body, compressed) {
         Ok(compressed_len) if compressed_len < body.len() => {
             bytes.truncate(1 + COMPRESS_LEN_SIZE + compressed_len);
             bytes

@@ -1,7 +1,7 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
- * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
+ * SPDX-License-Identifier: AGPL-3.0-only
  */
 
 use super::{
@@ -100,7 +100,7 @@ impl RopContext<'_, '_> {
             self.invalidate_mailbox();
         }
         let mut resolved = resolved.into_iter();
-        let ids: SmallVec<[PropId; 16]> = names
+        let ids: SmallVec<PropId, 16> = names
             .iter()
             .map(|name| match name {
                 NameLookup::Fixed(id) => *id,
@@ -208,7 +208,7 @@ impl RopContext<'_, '_> {
             self.invalidate_mailbox();
         }
         let names = AccountNamedProps::new(&cache);
-        let keys: SmallVec<[PropKeyRef<'_>; 16]> = request
+        let keys: SmallVec<PropKeyRef<'_>, 16> = request
             .property_ids
             .iter()
             .map(|id| {

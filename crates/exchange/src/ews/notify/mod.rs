@@ -1,7 +1,7 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
- * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
+ * SPDX-License-Identifier: AGPL-3.0-only
  */
 
 pub mod groupware_log;
@@ -31,7 +31,7 @@ use common::{
     MessageStoreCache, Server, cache::exchange_sessions::ExchangeSessionLimit,
     network::memory::MemoryClass,
 };
-use email::cache::{MessageCacheFetch, email::MessageCacheAccess};
+use email::cache::email::MessageCacheAccess;
 use exchange_proto::{
     common::time::UtcSeconds,
     ews::{
@@ -59,7 +59,6 @@ use exchange_proto::{
 use groupware::cache::GroupwareCache;
 use groupware_log::{GROUPWARE_KINDS, GroupwareScan, KINDS};
 use http_proto::HttpResponse;
-use hyper::header::SET_COOKIE;
 use scan::{Cursor, Place, ScanEvent, ScanInput, ScanObject, Scope};
 use smallvec::SmallVec;
 use std::{borrow::Cow, slice, sync::Arc, time::Duration};
@@ -79,11 +78,11 @@ const INVALID_WATERMARK: &str = "The watermark is invalid.";
 const NOT_PULL: &str = "The subscription is not a pull subscription.";
 const TOO_MANY: &str = "The account has too many subscriptions.";
 const BUSY: &str = "The server cannot hold more subscription state right now.";
-const AFFINITY_COOKIE: &str = "X-BackEndOverrideCookie";
 const SECONDS_PER_MINUTE: u64 = 60;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Lookup {
+    Malformed,
     NotFound,
     Denied,
 }
@@ -110,9 +109,9 @@ pub(crate) struct AccountSnapshot {
     pub snapshot: Snapshot,
 }
 
-pub(crate) struct Snapshots(SmallVec<[AccountSnapshot; 1]>);
+pub(crate) struct Snapshots(SmallVec<AccountSnapshot, 1>);
 
-pub(crate) type Accounts = SmallVec<[u32; 4]>;
+pub(crate) type Accounts = SmallVec<u32, 4>;
 
 impl Snapshot {
     pub async fn load(server: &Server, ctx: &EwsContext) -> trc::Result<Self> {
@@ -130,10 +129,12 @@ impl Snapshot {
                 });
             }
         }
+        let tree = ctx.folder_tree(server).await?;
+        let (ids, messages) = EmailIds::load_with_messages(server, ctx).await?;
         Ok(Snapshot {
-            tree: ctx.folder_tree(server).await?,
-            messages: server.get_cached_messages(account_id).await?,
-            ids: EmailIds::load(server, ctx).await?,
+            tree,
+            messages,
+            ids,
             groupware,
         })
     }
@@ -283,7 +284,7 @@ impl Snapshots {
         &'x self,
         subscription: &'x EwsSubscription,
         now: u64,
-    ) -> SmallVec<[Option<ScanInput<'x>>; 1]> {
+    ) -> SmallVec<Option<ScanInput<'x>>, 1> {
         subscription
             .watches
             .iter()
@@ -380,9 +381,10 @@ pub(crate) fn lookup(
     principal: u32,
     id: &SubscriptionId<'_>,
 ) -> Result<Arc<EwsSubscription>, Lookup> {
-    let key = EwsSubscriptionId::decode(id.0.as_ref())
-        .filter(|key| key.account == ctx.account.account_id)
-        .ok_or(Lookup::NotFound)?;
+    let key = EwsSubscriptionId::decode(id.0.as_ref()).ok_or(Lookup::Malformed)?;
+    if key.account != ctx.account.account_id {
+        return Err(Lookup::NotFound);
+    }
     let subscription = match find(server, key.account, key.id, now()) {
         Found::Live(subscription) if subscription.id == key => subscription,
         Found::Live(_) | Found::Tombstone(_) | Found::Gone => return Err(Lookup::NotFound),
@@ -436,7 +438,9 @@ fn bury(server: &Server, subscription: Arc<EwsSubscription>, now: u64) {
 impl Lookup {
     fn status(self) -> Status<'static> {
         match self {
-            Lookup::NotFound => Status::error(ResponseCode::ErrorSubscriptionNotFound, NOT_FOUND),
+            Lookup::Malformed | Lookup::NotFound => {
+                Status::error(ResponseCode::ErrorSubscriptionNotFound, NOT_FOUND)
+            }
             Lookup::Denied => {
                 Status::error(ResponseCode::ErrorSubscriptionAccessDenied, ACCESS_DENIED)
             }
@@ -493,7 +497,7 @@ pub(crate) async fn subscribe(
     };
     let mut out = Vec::with_capacity(RESPONSE_CAPACITY);
     let mut messages = ctx.envelope(&mut out).shape_a(Operation::Subscribe);
-    let created = match outcome {
+    match outcome {
         Ok(subscription) => {
             messages.message(&MessageResult {
                 status: Status::SUCCESS,
@@ -512,26 +516,13 @@ pub(crate) async fn subscribe(
                     }),
                 }),
             });
-            true
         }
         Err(status) => {
             messages.message(&MessageResult::<SubscribeMessage> { status, body: None });
-            false
         }
-    };
+    }
     messages.finish();
-    let response = ews_response(out);
-    Ok(if created {
-        response.with_header(
-            SET_COOKIE,
-            format!(
-                "{AFFINITY_COOKIE}={}; Path=/; Secure; HttpOnly",
-                server.core.network.node_id
-            ),
-        )
-    } else {
-        response
-    })
+    Ok(ews_response(out))
 }
 
 struct Requested<'r, 'a> {
@@ -552,7 +543,7 @@ async fn create(
     let groups = group_accounts(server, ctx).await?;
     let mut accounts = Accounts::new();
     accounts.push(account_id);
-    let mut mailboxes: SmallVec<[(&str, u32); 2]> = SmallVec::new();
+    let mut mailboxes: SmallVec<(&str, u32), 2> = SmallVec::new();
     match requested.folders {
         SubscriptionFolders::All => accounts.extend(groups.iter().copied()),
         SubscriptionFolders::Some(ids) => {
@@ -609,7 +600,7 @@ async fn create(
             })
             .collect(),
         SubscriptionFolders::Some(ids) => {
-            let mut nodes: SmallVec<[(u32, FolderNode); 4]> =
+            let mut nodes: SmallVec<(u32, FolderNode), 4> =
                 SmallVec::with_capacity(ids.len().min(own.snapshot.tree.len()));
             for id in ids {
                 let local;
@@ -686,7 +677,7 @@ async fn create(
                         .iter()
                         .filter(|(account, _)| *account == loaded.account_id)
                         .map(|(_, node)| *node)
-                        .collect::<SmallVec<_>>();
+                        .collect::<SmallVec<_, 4>>();
                     (!held.is_empty()).then(|| Watch {
                         account_id: loaded.account_id,
                         scope: Scope::folders(held),

@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
  * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
  */
@@ -14,15 +14,18 @@ use common::{
 };
 use mail_auth::{
     AuthenticatedMessage, Dkim2Result,
+    crypto::SigningKey,
+    dkim::{self, BodyHash, Canonicalization, DkimSigner},
     dkim2::{
         ChainBinding, Dkim2Error, Dkim2Output, Dkim2Signed, Envelope, Hop, MessageInstance,
         Signature, Verification,
     },
     headers::HeaderWriter,
+    signer::Ready,
 };
 use mail_parser::HeaderForm;
 use memchr::memchr_iter;
-use std::{borrow::Cow, iter::once, sync::Arc};
+use std::{borrow::Cow, cell::OnceCell, iter::once, sync::Arc};
 use trc::{Dkim2Event, EventType};
 use utils::sanitize_email;
 
@@ -132,18 +135,7 @@ impl DkimSign for Server {
             } else {
                 &signers.dkim1
             };
-            for signer in dkim1_signers {
-                let result = match (signer, params.raw_headers) {
-                    (Dkim1Signer::RsaSha256(signer), None) => signer.sign(raw_message),
-                    (Dkim1Signer::Ed25519Sha256(signer), None) => signer.sign(raw_message),
-                    (Dkim1Signer::RsaSha256(signer), Some(headers)) => {
-                        signer.sign_chained([headers, raw_message].iter().copied())
-                    }
-                    (Dkim1Signer::Ed25519Sha256(signer), Some(headers)) => {
-                        signer.sign_chained([headers, raw_message].iter().copied())
-                    }
-                };
-
+            for result in sign_dkim1(dkim1_signers, params.raw_headers, raw_message) {
                 match result {
                     Ok(signature) => {
                         signature.write_header(&mut headers);
@@ -376,6 +368,59 @@ pub(crate) struct SignedMessage {
     pub headers: Vec<u8>,
     pub dkim2_signed: bool,
     pub stripped_message: Option<Vec<u8>>,
+}
+
+fn sign_dkim1<'x>(
+    signers: &[Dkim1Signer],
+    raw_headers: Option<&'x [u8]>,
+    raw_message: &'x [u8],
+) -> impl Iterator<Item = mail_auth::Result<dkim::Signature>> {
+    let relaxed_signers = signers
+        .iter()
+        .filter(|signer| signer.body_canonicalization() == Canonicalization::Relaxed)
+        .count();
+    let simple_signers = signers.len() - relaxed_signers;
+    let message = Dkim1Message {
+        raw_headers,
+        raw_message,
+        shared_relaxed: (relaxed_signers > 1).then(OnceCell::new),
+        shared_simple: (simple_signers > 1).then(OnceCell::new),
+    };
+    signers.iter().map(move |signer| match signer {
+        Dkim1Signer::RsaSha256(signer) => message.sign(signer),
+        Dkim1Signer::Ed25519Sha256(signer) => message.sign(signer),
+    })
+}
+
+struct Dkim1Message<'x> {
+    raw_headers: Option<&'x [u8]>,
+    raw_message: &'x [u8],
+    shared_relaxed: Option<OnceCell<BodyHash>>,
+    shared_simple: Option<OnceCell<BodyHash>>,
+}
+
+impl Dkim1Message<'_> {
+    fn sign<T: SigningKey>(
+        &self,
+        signer: &DkimSigner<T, Ready>,
+    ) -> mail_auth::Result<dkim::Signature> {
+        let raw_message = self.raw_message;
+        let body_hash = match signer.template().cb {
+            Canonicalization::Relaxed => &self.shared_relaxed,
+            Canonicalization::Simple => &self.shared_simple,
+        }
+        .as_ref()
+        .map(|hash| hash.get_or_init(|| signer.compute_body_hash(raw_message)));
+
+        match (self.raw_headers, body_hash) {
+            (None, None) => signer.sign(raw_message),
+            (None, Some(body_hash)) => signer.sign_with_body_hash(raw_message, body_hash),
+            (Some(headers), None) => signer.sign_chained([headers, raw_message]),
+            (Some(headers), Some(body_hash)) => {
+                signer.sign_chained_with_body_hash([headers, raw_message], body_hash)
+            }
+        }
+    }
 }
 
 fn log_dkim2_error(err: mail_auth::Error, session_id: u64) {

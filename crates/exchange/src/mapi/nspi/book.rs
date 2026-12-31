@@ -1,20 +1,20 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
- * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
+ * SPDX-License-Identifier: AGPL-3.0-only
  */
 
 use super::{
     page::{
-        AbKind, Anchor, Page, RowKey, RowRef, Seek, Strategy, Window, display_name, fold, fraction,
-        select, target,
+        AbKind, Anchor, Page, RowKey, RowRef, Seek, Strategy, Window, display_name, fraction,
+        select, sort_cmp, target,
     },
     scan::{
         AbView, Addresses, Detail, DirectoryScan, ScanScope, directory_ref_from_email, visible_key,
         visible_ref,
     },
 };
-use crate::identity::{DirectoryRef, deployment_guid, directory_dn, legacy_dn};
+use crate::identity::{DirectoryRef, deployment_guid, directory_dn, home_mdb_dn, legacy_dn};
 use ahash::AHashSet;
 use common::{
     Server,
@@ -23,7 +23,10 @@ use common::{
 };
 use exchange_proto::{
     common::Guid,
-    ids::entryid::{AddressBookEntryId, EntryId, EphemeralEntryId},
+    ids::{
+        entryid::{AddressBookEntryId, EntryId, EphemeralEntryId},
+        essdn::LegacyDn,
+    },
     mapi::nspi::{MinimalId, NspiStatus, tags::DT_MAILUSER},
 };
 use registry::schema::{enums::ResourceKind, structs::Account};
@@ -56,11 +59,11 @@ pub struct AbEntry {
     pub mid: MinimalId,
     pub kind: AbKind,
     pub display_name: Box<str>,
-    pub sort_key: Box<str>,
     pub account: Box<str>,
     pub smtp: Box<str>,
     pub proxies: Box<[Box<str>]>,
     pub dn: Box<str>,
+    pub home_mdb: Option<Box<str>>,
     pub permanent_id: Box<[u8]>,
     pub ephemeral_id: Box<[u8]>,
     pub search_key: Box<[u8]>,
@@ -107,7 +110,6 @@ impl AbEntry {
 
     fn heap_bytes(&self) -> u64 {
         let texts = self.display_name.len()
-            + self.sort_key.len()
             + self.account.len()
             + self.smtp.len()
             + self.dn.len()
@@ -188,6 +190,10 @@ impl<'x> Book<'x> {
 
     pub fn set_resource_detail(&mut self, detail: ResourceDetail) {
         self.resource_detail = detail;
+    }
+
+    pub fn server_guid(&self) -> &Guid {
+        &self.server_guid
     }
 
     pub fn server(&self) -> &'x Server {
@@ -451,7 +457,9 @@ impl AddressBook {
     }
 
     pub fn from_entries(mut entries: Vec<AbEntry>) -> Self {
-        entries.sort_unstable_by(|a, b| a.sort_key.cmp(&b.sort_key).then(a.mid.cmp(&b.mid)));
+        entries.sort_unstable_by(|a, b| {
+            sort_cmp(&a.display_name, &b.display_name).then(a.mid.cmp(&b.mid))
+        });
         AddressBook {
             entries,
             memory: None,
@@ -480,6 +488,15 @@ pub async fn directory_entry(
     access_token: &AccessToken,
     principal: DirectoryRef,
 ) -> trc::Result<Option<AbEntry>> {
+    directory_entry_detail(server, access_token, principal, ResourceDetail::Kind).await
+}
+
+pub async fn directory_entry_detail(
+    server: &Server,
+    access_token: &AccessToken,
+    principal: DirectoryRef,
+    detail: ResourceDetail,
+) -> trc::Result<Option<AbEntry>> {
     let Some(key) = visible_ref(server, access_token, principal).await? else {
         return Ok(None);
     };
@@ -487,7 +504,7 @@ pub async fn directory_entry(
         server,
         &deployment_guid(&server.core.network.server_name),
         &key,
-        ResourceDetail::Kind,
+        detail,
     )
     .await
 }
@@ -600,16 +617,20 @@ pub(crate) async fn entry(
     search_key.extend_from_slice(SEARCH_KEY_PREFIX);
     search_key.extend(dn.as_str().bytes().map(|b| b.to_ascii_uppercase()));
     search_key.push(0);
+    let home_mdb = match kind {
+        AbKind::User => home_mdb_dn(principal, &smtp).map(LegacyDn::into_boxed_str),
+        AbKind::List => None,
+    };
     Ok(Some(AbEntry {
         principal,
         mid,
         kind,
-        sort_key: fold(&display_name).into_boxed_str(),
         display_name,
         account: subject.account_name().into(),
         smtp,
         proxies: proxies.into_boxed_slice(),
         dn: dn.as_str().into(),
+        home_mdb,
         permanent_id: permanent_id.into_boxed_slice(),
         ephemeral_id: ephemeral_id.into_boxed_slice(),
         search_key: search_key.into_boxed_slice(),

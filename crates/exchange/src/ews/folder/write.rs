@@ -1,7 +1,7 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
- * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
+ * SPDX-License-Identifier: AGPL-3.0-only
  */
 
 use super::{
@@ -400,6 +400,15 @@ pub(crate) async fn empty_folder(
                 continue;
             }
         };
+        if let FolderNode::Special(special) = entry.node
+            && special.mailbox_on_write()
+        {
+            statuses.push(match mail_allowed(ctx) {
+                Ok(()) => Status::SUCCESS,
+                Err(err) => err.status(),
+            });
+            continue;
+        }
         let Some(mailbox_id) = mailbox_of(entry.node) else {
             statuses.push(Status::error(
                 ResponseCode::ErrorCannotEmptyFolder,
@@ -459,8 +468,7 @@ async fn empty_mailbox(
     mailbox_id: u32,
     trash_id: Option<u32>,
 ) -> trc::Result<Result<(), ItemError>> {
-    let account_id = ctx.account.account_id;
-    let committed = commit_edits(server, caller, account_id, &[mailbox_id], |round, _| {
+    let committed = commit_edits(server, ctx, caller, &[mailbox_id], |round, _| {
         let cache = round.cache;
         for message in cache.in_mailbox(mailbox_id) {
             let document_id = message.document_id();

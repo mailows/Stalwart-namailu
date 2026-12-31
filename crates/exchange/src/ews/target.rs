@@ -1,7 +1,7 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
- * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
+ * SPDX-License-Identifier: AGPL-3.0-only
  */
 
 use super::context::{EwsAccount, EwsContext, ResolvedMailbox, TreeMemo};
@@ -112,6 +112,8 @@ pub(crate) async fn admitted(
         .map(|(access, visible)| EwsContext {
             version: ctx.version,
             precision: ctx.precision,
+            time_zone: ctx.time_zone,
+            has_time_zone: ctx.has_time_zone,
             account: EwsAccount {
                 account_id,
                 data_types: ctx.account.data_types,

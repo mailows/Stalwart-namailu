@@ -1,17 +1,15 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
- * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
+ * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-use crate::{
-    access::restrict_data_types,
-    folders::{ExchangeFolders, FolderTree, access::ViewRights},
-};
+use crate::folders::{ExchangeFolders, FolderTree, access::ViewRights};
+use calcard::common::timezone::Tz;
 use common::{Server, auth::AccessToken};
 use exchange_proto::ews::{
-    ServerVersionInfo,
-    envelope::{EnvelopeWriter, XmlDecl},
+    ServerVersionInfo, definition_zone,
+    envelope::{EnvelopeWriter, MessagesWriter, XmlDecl},
     header::SoapHeader,
     schema::DateTimePrecision,
 };
@@ -36,6 +34,8 @@ pub(crate) struct EwsCaller<'a> {
 pub(crate) struct EwsContext {
     pub version: ServerVersionInfo,
     pub precision: DateTimePrecision,
+    pub time_zone: Tz,
+    pub has_time_zone: bool,
     pub account: EwsAccount,
     pub caller: AccessToken,
     pub access: ViewRights,
@@ -63,7 +63,7 @@ pub(crate) enum MailboxOwner {
 impl EwsAccount {
     pub fn new(access_token: &AccessToken) -> Self {
         let mut data_types = Bitmap::all();
-        restrict_data_types(access_token, &mut data_types);
+        access_token.restrict_data_types(&mut data_types);
         EwsAccount {
             account_id: access_token.account_id(),
             data_types,
@@ -77,6 +77,7 @@ impl EwsContext {
         header: &SoapHeader<'_>,
         access_token: &AccessToken,
     ) -> Self {
+        let zone = header.time_zone.as_ref().and_then(definition_zone);
         EwsContext {
             version,
             account: EwsAccount::new(access_token),
@@ -88,6 +89,8 @@ impl EwsContext {
             precision: header
                 .date_time_precision
                 .unwrap_or(DateTimePrecision::Seconds),
+            time_zone: zone.unwrap_or(Tz::UTC),
+            has_time_zone: zone.is_some(),
         }
     }
 
@@ -144,13 +147,23 @@ impl EwsContext {
         self.with_precision(EnvelopeWriter::begin(out, &self.version, XmlDecl::Emit))
     }
 
-    pub fn stream_envelope<'o>(&self, out: &'o mut Vec<u8>, decl: XmlDecl) -> EnvelopeWriter<'o> {
-        self.with_precision(EnvelopeWriter::begin_stream(out, &self.version, decl))
+    pub fn unprefixed_envelope<'o>(&self, out: &'o mut Vec<u8>) -> EnvelopeWriter<'o> {
+        self.with_precision(EnvelopeWriter::begin_unprefixed(out, &self.version))
+    }
+
+    pub fn stream_messages<'o>(&self, out: &'o mut Vec<u8>) -> MessagesWriter<'o> {
+        let mut messages = MessagesWriter::begin_stream(out, &self.version);
+        messages.set_millis(self.millis());
+        messages
     }
 
     fn with_precision<'o>(&self, mut envelope: EnvelopeWriter<'o>) -> EnvelopeWriter<'o> {
-        envelope.set_millis(self.precision == DateTimePrecision::Milliseconds);
+        envelope.set_millis(self.millis());
         envelope
+    }
+
+    fn millis(&self) -> bool {
+        self.precision == DateTimePrecision::Milliseconds
     }
 }
 

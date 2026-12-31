@@ -1,18 +1,23 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
  * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
  */
 
 use crate::{
     object::{AnyId, JmapObject, JmapObjectId},
-    request::deserialize::{CowStr, DeserializeArguments},
+    request::deserialize::DeserializeArguments,
     types::date::UTCDate,
 };
 use jmap_tools::{Element, Key, Property};
 use serde::{Serialize, Serializer};
-use std::{borrow::Cow, fmt::Display, str::FromStr};
+use std::{
+    borrow::Cow,
+    fmt::{self, Display},
+    str::FromStr,
+};
 use types::{id::Id, text::Text, type_state::DataType};
+use utils::text::CowStr;
 
 #[derive(Debug, Clone, Default)]
 pub struct ShareNotification;
@@ -41,8 +46,14 @@ pub enum ShareNotificationValue {
 }
 
 impl Property for ShareNotificationProperty {
-    fn try_parse(_: Option<&Key<'_, Self>>, value: &str) -> Option<Self> {
-        ShareNotificationProperty::parse(value)
+    fn try_parse(key: Option<&Key<'_, Self>>, value: &str) -> Option<Self> {
+        match (key, ShareNotificationProperty::parse(value)?) {
+            (
+                Some(Key::Property(ShareNotificationProperty::ChangedBy)),
+                ShareNotificationProperty::Name,
+            ) => Some(ShareNotificationProperty::ChangedByName),
+            (_, property) => Some(property),
+        }
     }
 
     fn to_cow(&self) -> Cow<'static, str> {
@@ -97,16 +108,7 @@ impl Element for ShareNotificationValue {
         }
     }
 
-    fn to_cow(&self) -> Cow<'static, str> {
-        self.text().to_cow()
-    }
-
-    fn serialize_text<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        match self {
-            ShareNotificationValue::Date(date) => date.serialize(serializer),
-            value => value.text().serialize(serializer),
-        }
-    }
+    value_text!(Date);
 }
 
 impl ShareNotificationValue {
@@ -125,7 +127,7 @@ impl ShareNotificationProperty {
             b"id" => Some(ShareNotificationProperty::Id),
             b"created" => Some(ShareNotificationProperty::Created),
             b"changedBy" => Some(ShareNotificationProperty::ChangedBy),
-            b"name" => Some(ShareNotificationProperty::ChangedByName),
+            b"name" => Some(ShareNotificationProperty::Name),
             b"email" => Some(ShareNotificationProperty::ChangedByEmail),
             b"principalId" => Some(ShareNotificationProperty::ChangedByPrincipalId),
             b"objectType" => Some(ShareNotificationProperty::ObjectType),
@@ -234,29 +236,6 @@ impl<'de> DeserializeArguments<'de> for ShareNotificationComparator {
     }
 }
 
-impl ShareNotificationFilter {
-    pub fn into_string(self) -> Cow<'static, str> {
-        match self {
-            ShareNotificationFilter::After(_) => "after",
-            ShareNotificationFilter::Before(_) => "before",
-            ShareNotificationFilter::ObjectType(_) => "objectType",
-            ShareNotificationFilter::ObjectAccountId(_) => "objectAccountId",
-            ShareNotificationFilter::_T(s) => return Cow::Owned(s),
-        }
-        .into()
-    }
-}
-
-impl ShareNotificationComparator {
-    pub fn into_string(self) -> Cow<'static, str> {
-        match self {
-            ShareNotificationComparator::Created => "created",
-            ShareNotificationComparator::_T(s) => return Cow::Owned(s),
-        }
-        .into()
-    }
-}
-
 impl Default for ShareNotificationFilter {
     fn default() -> Self {
         ShareNotificationFilter::_T(String::new())
@@ -283,52 +262,12 @@ impl From<Id> for ShareNotificationValue {
     }
 }
 
-impl JmapObjectId for ShareNotificationValue {
-    fn as_id(&self) -> Option<Id> {
-        if let ShareNotificationValue::Id(id) = self {
-            Some(*id)
-        } else {
-            None
-        }
-    }
+jmap_object_ids!(ShareNotificationValue { id Id });
 
-    fn as_any_id(&self) -> Option<AnyId> {
-        if let ShareNotificationValue::Id(id) = self {
-            Some(AnyId::Id(*id))
-        } else {
-            None
-        }
-    }
-
-    fn as_id_ref(&self) -> Option<&str> {
-        None
-    }
-
-    fn try_set_id(&mut self, _: AnyId) -> bool {
-        false
-    }
-}
-
-impl JmapObjectId for ShareNotificationProperty {
-    fn as_id(&self) -> Option<Id> {
-        None
-    }
-
-    fn as_any_id(&self) -> Option<AnyId> {
-        None
-    }
-
-    fn as_id_ref(&self) -> Option<&str> {
-        None
-    }
-
-    fn try_set_id(&mut self, _: AnyId) -> bool {
-        false
-    }
-}
+impl JmapObjectId for ShareNotificationProperty {}
 
 impl Display for ShareNotificationProperty {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}", self.to_cow())
     }
 }

@@ -1,11 +1,11 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
- * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
+ * SPDX-License-Identifier: AGPL-3.0-only
  */
 
 use super::{
-    body::{BodyChoice, char_prefix},
+    body::BodyChoice,
     flag::{LastVerb, StoredMail, rendered_flag},
 };
 use crate::{
@@ -26,7 +26,7 @@ use exchange_proto::{
         ical::{
             MeetingRole,
             eas::{MeetingHistory, MeetingKind, meeting_request_to_eas},
-            event_meeting_role,
+            event_meeting_role, parsed_reply_class,
         },
     },
     eas::{
@@ -60,12 +60,11 @@ const IMPORTANCE_NORMAL: u8 = 1;
 const IMPORTANCE_HIGH: u8 = 2;
 const ATTACHMENT_METHOD_NORMAL: u8 = 1;
 const ATTACHMENT_METHOD_EMBEDDED: u8 = 5;
-const DEFAULT_ATTACHMENT_NAME: &str = "attachment";
+pub(crate) const DEFAULT_ATTACHMENT_NAME: &str = "attachment";
 const EML_EXTENSION: &str = ".eml";
 pub(crate) const NATIVE_PLAIN: u8 = 1;
-const NATIVE_HTML: u8 = 2;
+pub(crate) const NATIVE_HTML: u8 = 2;
 const CONVERSATION_ID_LEN: usize = 16;
-const FIND_PREVIEW_CHARS: usize = 255;
 const ADDRESS_SEPARATOR: &str = ", ";
 const REPLY_TO_SEPARATOR: &str = ";";
 
@@ -105,12 +104,6 @@ impl<'a> MailFlags<'a> {
     fn category_list<const ITEM: u16>(&self) -> List<Cow<'a, str>, ITEM> {
         List(self.names.resolve(self.categories).collect())
     }
-
-    pub fn change(&self) -> Email<'a> {
-        let mut email = Email::default();
-        self.apply(&mut email);
-        email
-    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -121,12 +114,17 @@ pub struct MeetingPart {
 }
 
 impl MeetingPart {
-    pub fn find(meta: &ArchivedMessageMetadata, max_size: usize) -> Option<Self> {
+    pub fn find(
+        meta: &ArchivedMessageMetadata,
+        max_size: usize,
+        version: ProtocolVersion,
+    ) -> Option<Self> {
         let (method, part) = meeting_part(meta)?;
         let kind = match method {
             MeetingMethod::Request => MeetingKind::Request,
             MeetingMethod::Cancel => MeetingKind::Cancellation,
-            MeetingMethod::Reply => return None,
+            MeetingMethod::Counter if version >= ProtocolVersion::V161 => MeetingKind::Counter,
+            MeetingMethod::Reply | MeetingMethod::Counter => return None,
         };
         if !within_limit(&part, max_size) {
             return None;
@@ -151,13 +149,6 @@ impl MeetingPart {
         let source = meta.source(part.message(), raw)?;
         let text = part.text(&source)?;
         ICalendar::parse(text.text.as_ref()).ok()
-    }
-
-    fn message_class(&self) -> &'static str {
-        match self.kind {
-            MeetingKind::Request => MESSAGE_CLASS_MEETING_REQUEST,
-            MeetingKind::Cancellation => MESSAGE_CLASS_MEETING_CANCELED,
-        }
     }
 }
 
@@ -203,18 +194,38 @@ impl<'a> MailSource<'a, '_> {
         &self,
         owner: &[String],
         version: ProtocolVersion,
-    ) -> Option<(MeetingPart, Option<MeetingRequest<'static>>)> {
+    ) -> Option<(MeetingPart, &'static str, Option<MeetingRequest<'static>>)> {
         let meeting = self.meeting?;
-        let request = match event_meeting_role(&meeting.ical, owner) {
-            MeetingRole::Organizer => None,
-            MeetingRole::Attendee | MeetingRole::None => Some(meeting_request_to_eas(
+        let kind = meeting.part.kind;
+        let class = match kind {
+            MeetingKind::Request => MESSAGE_CLASS_MEETING_REQUEST,
+            MeetingKind::Cancellation => MESSAGE_CLASS_MEETING_CANCELED,
+            MeetingKind::Counter => parsed_reply_class(&meeting.ical, self.sender()),
+        };
+        let request = if kind == MeetingKind::Counter
+            || !matches!(
+                event_meeting_role(&meeting.ical, owner),
+                MeetingRole::Organizer
+            ) {
+            Some(meeting_request_to_eas(
                 &meeting.ical,
-                meeting.part.kind,
+                kind,
                 meeting.history,
                 version,
-            )?),
+            )?)
+        } else {
+            None
         };
-        Some((meeting.part, request))
+        Some((meeting.part, class, request))
+    }
+
+    fn sender(&self) -> Option<&'a str> {
+        self.meta
+            .root()
+            .envelope()
+            .addresses(AddressHeader::From, Occurrence::Last)
+            .mailboxes()
+            .find_map(|mailbox| mailbox.address)
     }
 
     fn header(&self, name: &str) -> Option<&[u8]> {
@@ -276,7 +287,6 @@ impl<'a> MailSource<'a, '_> {
     pub fn find(&self, flags: MailFlags<'a>, draft: bool) -> FindMailProperties<'a> {
         let root = self.meta.root();
         let envelope = root.envelope();
-        let preview = char_prefix(self.meta.preview().trim(), FIND_PREVIEW_CHARS);
         FindMailProperties {
             subject: envelope.subject().map(Cow::Borrowed),
             date_received: Some(self.received_date()),
@@ -286,7 +296,6 @@ impl<'a> MailSource<'a, '_> {
             importance: Some(self.importance()),
             read: Some(flags.read),
             is_draft: Some(draft),
-            preview: (!preview.is_empty()).then_some(Cow::Borrowed(preview)),
             has_attachments: Some(root.attachments().next().is_some()),
             from: format_addresses(envelope.addresses(AddressHeader::From, Occurrence::Last)),
         }
@@ -301,9 +310,9 @@ impl<'a> MailSource<'a, '_> {
         version: ProtocolVersion,
     ) -> Email<'a> {
         let meeting = self.meeting(owner, version);
-        let calendar_part = meeting.as_ref().map(|(meeting, _)| meeting.part_id);
+        let calendar_part = meeting.as_ref().map(|(meeting, _, _)| meeting.part_id);
         let (message_class, content_class, meeting_request) = match meeting {
-            Some((meeting, request)) => (meeting.message_class(), CONTENT_CLASS_MEETING, request),
+            Some((_, class, request)) => (class, CONTENT_CLASS_MEETING, request),
             None => (self.message_class(), CONTENT_CLASS, None),
         };
         let root = self.meta.root();
@@ -379,7 +388,7 @@ pub(crate) fn conversation_thread_id(id: &[u8]) -> Option<u32> {
 pub(crate) fn listed_attachments<'a>(
     root: MessageView<'a>,
 ) -> impl Iterator<Item = PartView<'a>> + use<'a> {
-    let mut listed: SmallVec<[(u32, BodyList); 8]> = root
+    let mut listed: SmallVec<(u32, BodyList), 8> = root
         .attachments()
         .map(|part| (part.id(), BodyList::Attachments))
         .chain(root.html_body().map(|part| (part.id(), BodyList::Html)))

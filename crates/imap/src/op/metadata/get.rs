@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
  * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
  */
@@ -100,7 +100,12 @@ impl<T: SessionStream> SessionData<T> {
                 }
                 _ => None,
             };
-            (shared, private, mailbox.role, Some(mailbox.id()))
+            let role = if mailbox.account_id == self.account_id {
+                mailbox.role
+            } else {
+                SpecialUse::None
+            };
+            (shared, private, role, Some(mailbox.id()))
         };
 
         let shared_source = match &shared {

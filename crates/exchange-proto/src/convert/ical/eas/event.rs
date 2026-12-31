@@ -1,7 +1,7 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
- * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
+ * SPDX-License-Identifier: AGPL-3.0-only
  */
 
 use std::{borrow::Cow, cmp::Reverse, str::FromStr};
@@ -17,7 +17,7 @@ use calcard::{
     },
 };
 use jiff::{SignedDuration, Timestamp, civil::Time, tz::Offset};
-use smallvec::{SmallVec, smallvec};
+use smallvec::SmallVec;
 
 use super::{
     attendee_status, attendee_type,
@@ -32,8 +32,8 @@ use crate::{
         blob::{RecurrencePattern, RuleCount, TERRITORY_ZONES, TzRule, local_from_minutes},
         ical::{
             patch::{
-                TimeTarget, create_override, set_busy_status, set_disallow_counter, set_text,
-                set_value,
+                TimeTarget, create_override, set_busy_status, set_disallow_counter,
+                set_html_description, set_text, set_value,
             },
             props::REMINDER_DESCRIPTION,
             series::{TimeForm, time_form},
@@ -73,6 +73,7 @@ const ALL_DAY: u8 = 1;
 pub struct EventUpdate<'x> {
     pub calendar: &'x Calendar<'x>,
     pub description: Option<&'x str>,
+    pub description_html: Option<&'x str>,
     pub organizer: &'x str,
     pub version: ProtocolVersion,
     pub now: Timestamp,
@@ -96,10 +97,8 @@ pub fn event_from_eas(ical: &mut ICalendar, update: &EventUpdate<'_>) -> Result<
             tz: Tz::UTC,
             tzid: None,
         })
-    } else if recurrence.is_some() {
-        Zone::decode(calendar.timezone.as_ref()).resolved(start)
     } else {
-        Zone::decode(calendar.timezone.as_ref())
+        Zone::decode(calendar.timezone.as_ref()).resolved(start)
     };
     let (start, end) = if all_day {
         let start = match calendar.start_time {
@@ -154,8 +153,13 @@ pub fn event_from_eas(ical: &mut ICalendar, update: &EventUpdate<'_>) -> Result<
             calendar.location.as_deref(),
             calendar.location_details.as_ref(),
         ),
-        update.description,
+        update
+            .description
+            .filter(|_| update.description_html.is_none()),
     );
+    if let Some(html) = update.description_html {
+        set_html_description(component, html, update.description);
+    }
     if let Some(Edit::Set(value)) = calendar.sensitivity.and_then(class) {
         set_value(component, ICalendarProperty::Class, value);
     }
@@ -372,7 +376,7 @@ fn override_exception(
     component.entries.retain(|entry| {
         !matches!(
             entry.name,
-            ICalendarProperty::Dtstart | ICalendarProperty::Dtend
+            ICalendarProperty::Dtstart | ICalendarProperty::Dtend | ICalendarProperty::Duration
         )
     });
     component
@@ -415,7 +419,7 @@ fn override_exception(
 }
 
 fn category_entry(categories: &Categories<'_>) -> Option<ICalendarEntry> {
-    let values: SmallVec<[ICalendarValue; 1]> = categories
+    let values: SmallVec<ICalendarValue, 1> = categories
         .0
         .iter()
         .filter(|category| !category.is_empty())
@@ -448,7 +452,7 @@ fn organizer_entry(
     Ok(ICalendarEntry {
         name: ICalendarProperty::Organizer,
         params,
-        values: smallvec![mailto(organizer)],
+        values: SmallVec::from([mailto(organizer)]),
     })
 }
 
@@ -492,7 +496,7 @@ fn rrule_entry(rule: Box<ICalendarRecurrenceRule>) -> ICalendarEntry {
     ICalendarEntry {
         name: ICalendarProperty::Rrule,
         params: Vec::new(),
-        values: smallvec![ICalendarValue::RecurrenceRule(rule)],
+        values: SmallVec::from([ICalendarValue::RecurrenceRule(rule)]),
     }
 }
 
@@ -514,7 +518,7 @@ fn fill_texts(
 }
 
 fn remove_display_alarms(ical: &mut ICalendar, index: usize) -> Result<usize, ConvertError> {
-    let alarms: SmallVec<[u32; 2]> = ical
+    let alarms: SmallVec<u32, 2> = ical
         .components
         .get(index)
         .ok_or(ConvertError::Unsupported)?
@@ -549,19 +553,19 @@ fn add_alarm(ical: &mut ICalendar, main: usize, minutes: u32) -> Result<(), Conv
             ICalendarEntry {
                 name: ICalendarProperty::Action,
                 params: Vec::new(),
-                values: smallvec![ICalendarValue::Action(ICalendarAction::Display)],
+                values: SmallVec::from([ICalendarValue::Action(ICalendarAction::Display)]),
             },
             ICalendarEntry {
                 name: ICalendarProperty::Description,
                 params: Vec::new(),
-                values: smallvec![ICalendarValue::Text(REMINDER_DESCRIPTION.into())],
+                values: SmallVec::from([ICalendarValue::Text(REMINDER_DESCRIPTION.into())]),
             },
             ICalendarEntry {
                 name: ICalendarProperty::Trigger,
                 params: Vec::new(),
-                values: smallvec![ICalendarValue::Duration(ICalendarDuration::from_seconds(
-                    -i64::from(minutes) * SECONDS_PER_MINUTE
-                ))],
+                values: SmallVec::from([ICalendarValue::Duration(
+                    ICalendarDuration::from_seconds(-i64::from(minutes) * SECONDS_PER_MINUTE),
+                )]),
             },
         ],
         component_ids: Vec::new(),
@@ -599,7 +603,7 @@ fn attendee_entry(
     Some(ICalendarEntry {
         name: ICalendarProperty::Attendee,
         params,
-        values: smallvec![mailto(email)],
+        values: SmallVec::from([mailto(email)]),
     })
 }
 

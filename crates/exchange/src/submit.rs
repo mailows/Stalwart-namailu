@@ -1,7 +1,7 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
- * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
+ * SPDX-License-Identifier: AGPL-3.0-only
  */
 
 use crate::{
@@ -21,13 +21,14 @@ use common::{
 };
 use email::{
     cache::{MessageCacheFetch, email::MessageCacheAccess},
+    mailbox::INBOX_ID,
     message::{
         ingest::{IngestEmail, IngestSource},
         messagedata::{KEYWORD_BITS, MessageData, SERVER_SET_KEYWORDS},
     },
 };
 use mail_builder::headers::{Header, address::Address, date::Date};
-use mail_parser::{AddressList, HeaderName, MessageParser};
+use mail_parser::{AddressList, HeaderName, Headers, MessageParser};
 use registry::schema::enums::Permission;
 use smallvec::SmallVec;
 use smtp::{
@@ -45,13 +46,16 @@ use types::{
 };
 use utils::{sanitize_email, sanitize_envelope_address};
 
+mod ndr;
+
+use ndr::{DEFAULT_FROM_ADDRESS, DEFAULT_FROM_NAME, ReportSender, Undelivered};
+
 pub struct Submission<'x> {
     pub access_token: &'x AccessToken,
     pub account_id: u32,
     pub instance: &'x Arc<ServerInstance>,
     pub session_id: u64,
     pub message: Outgoing,
-    pub recipients: Recipients,
     pub options: SubmitOptions,
 }
 
@@ -118,17 +122,18 @@ pub enum AfterSend {
     },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Recipients {
-    Headers,
-    Explicit(Vec<String>),
-}
-
 #[derive(Debug)]
 pub struct Submitted {
     pub queue_id: QueueId,
     pub sent_copy: Option<trc::Result<u32>>,
     pub after_send: Option<trc::Result<CommitOutcome>>,
+    pub non_delivery: Option<NonDelivery>,
+}
+
+#[derive(Debug)]
+pub struct NonDelivery {
+    pub rejected: Vec<RejectedRecipient>,
+    pub report: trc::Result<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -156,9 +161,15 @@ struct Envelope {
     mail_from: String,
     rcpt_to: Vec<String>,
     prefix: Vec<u8>,
-    bcc: SmallVec<[Range<usize>; 1]>,
-    sender: SmallVec<[Range<usize>; 1]>,
+    bcc: SmallVec<Range<usize>, 1>,
+    stripped: SmallVec<Range<usize>, 1>,
     return_receipt: bool,
+}
+
+struct Queued {
+    queue_id: QueueId,
+    mail_from: String,
+    undelivered: Option<Undelivered>,
 }
 
 struct Wire {
@@ -187,6 +198,12 @@ struct SubmitTask {
     instance: Arc<ServerInstance>,
     session_id: u64,
     options: SubmitOptions,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FromName {
+    Account,
+    AsWritten,
 }
 
 enum Disposition {
@@ -227,6 +244,7 @@ const CLIENT_ID_MAX_LEN: usize = 64;
 const SUBMIT_ONCE_TTL_SECS: u64 = 86_400;
 const SUBMIT_ONCE_LOCK_SECS: u64 = 600;
 const AFTER_SEND_ATTEMPTS: usize = 5;
+const PERMANENT_REPLY: char = '5';
 
 enum Claim {
     Acquired(Vec<u8>),
@@ -252,7 +270,6 @@ impl ExchangeSubmit for Server {
             instance,
             session_id,
             message,
-            recipients,
             options,
         } = submission;
         if !access_token.is_member(account_id)
@@ -269,7 +286,7 @@ impl ExchangeSubmit for Server {
             session_id,
             options,
         };
-        match tokio::spawn(task.run(message, recipients)).await {
+        match tokio::spawn(task.run(message)).await {
             Ok(result) => result,
             Err(_) => Err(trc::EventType::Server(trc::ServerEvent::ThreadError)
                 .into_err()
@@ -355,11 +372,7 @@ impl SubmitOnce {
 }
 
 impl SubmitTask {
-    async fn run(
-        self,
-        message: Outgoing,
-        recipients: Recipients,
-    ) -> trc::Result<Result<Submitted, SubmitError>> {
+    async fn run(self, message: Outgoing) -> trc::Result<Result<Submitted, SubmitError>> {
         let claim = match self.options.once {
             Some(once) => match once
                 .claim(&self.server, self.access_token.account_id())
@@ -371,25 +384,32 @@ impl SubmitTask {
             },
             None => None,
         };
-        let queued = self.enqueue(message, recipients).await;
+        let queued = self.enqueue(message).await;
         if let Some(key) = &claim {
             if matches!(queued, Ok(Ok(_))) {
                 SubmitOnce::mark_sent(&self.server, key).await;
             }
             SubmitOnce::unlock(&self.server, key).await;
         }
-        let (queue_id, after_queue) = match queued? {
+        let (queued, after_queue) = match queued? {
             Ok(queued) => queued,
             Err(err) => return Ok(Err(err)),
         };
-        Ok(Ok(self.finish(queue_id, after_queue).await))
+        let mut submitted = self.finish(queued.queue_id, after_queue).await;
+        submitted.non_delivery = match queued.undelivered {
+            Some(undelivered) => Some(
+                self.report_undelivered(undelivered, &queued.mail_from)
+                    .await,
+            ),
+            None => None,
+        };
+        Ok(Ok(submitted))
     }
 
     async fn enqueue(
         &self,
         message: Outgoing,
-        recipients: Recipients,
-    ) -> trc::Result<Result<(QueueId, AfterQueue), SubmitError>> {
+    ) -> trc::Result<Result<(Queued, AfterQueue), SubmitError>> {
         let server = &self.server;
         let account_id = self.account_id;
         let (raw, reservation, disposition) = match message {
@@ -434,7 +454,11 @@ impl SubmitTask {
                     .caused_by(trc::location!())?,
             )
         };
-        let envelope = match Envelope::parse(&raw, &account, caller.as_ref(), recipients, || {
+        let from_name = match disposition {
+            Disposition::Stored { .. } => FromName::AsWritten,
+            Disposition::Discard | Disposition::SaveCopy(_) => FromName::Account,
+        };
+        let envelope = match Envelope::parse(&raw, &account, caller.as_ref(), from_name, || {
             server.core.network.message_id()
         }) {
             Ok(envelope) => envelope,
@@ -458,7 +482,7 @@ impl SubmitTask {
         Ok(self
             .queue(account, wire, reservation)
             .await
-            .map(|queue_id| (queue_id, after_queue)))
+            .map(|queued| (queued, after_queue)))
     }
 
     async fn queue(
@@ -466,7 +490,7 @@ impl SubmitTask {
         account: AccountInfo,
         wire: Wire,
         reservation: Option<MemoryReservation>,
-    ) -> Result<QueueId, SubmitError> {
+    ) -> Result<Queued, SubmitError> {
         let mut session = Session::<NullIo>::local(
             self.server.clone(),
             self.instance.clone(),
@@ -474,7 +498,7 @@ impl SubmitTask {
         );
         let _ = session
             .handle_mail_from(MailFrom {
-                address: wire.mail_from.into(),
+                address: wire.mail_from.as_str().into(),
                 hold_until: self
                     .options
                     .hold_until
@@ -498,6 +522,7 @@ impl SubmitTask {
             0
         };
         let mut rejected = Vec::new();
+        let requested = wire.rcpt_to.len();
         for address in wire.rcpt_to {
             let _ = session
                 .handle_rcpt_to(RcptTo {
@@ -513,19 +538,42 @@ impl SubmitTask {
                 });
             }
         }
-        if !rejected.is_empty() {
-            return Err(SubmitError::Recipients(rejected));
-        }
+        let undelivered = if rejected.is_empty() {
+            None
+        } else {
+            if rejected.len() == requested
+                || !rejected
+                    .iter()
+                    .all(|recipient| recipient.reply.starts_with(PERMANENT_REPLY))
+            {
+                return Err(SubmitError::Recipients(rejected));
+            }
+            let config = &self.server.core;
+            let sender = ReportSender {
+                name: session
+                    .eval_if(&config.smtp.queue.dsn.name)
+                    .await
+                    .unwrap_or_else(|| DEFAULT_FROM_NAME.to_string()),
+                address: session
+                    .eval_if(&config.smtp.queue.dsn.address)
+                    .await
+                    .unwrap_or_else(|| DEFAULT_FROM_ADDRESS.to_string()),
+                reporting_mta: config.network.server_name.clone(),
+            };
+            Some(Undelivered::new(rejected, &wire.message, sender))
+        };
 
         session.data.message = wire.message;
         session.data.message_memory = reservation;
         let response = session.queue_message(MessageOrigin::Internal).await;
         if let State::Accepted(queue_id) = session.state {
-            Ok(queue_id)
+            Ok(Queued {
+                queue_id,
+                mail_from: wire.mail_from,
+                undelivered,
+            })
         } else {
-            Err(SubmitError::Rejected(
-                String::from_utf8_lossy(&response).trim_end().into(),
-            ))
+            Err(SubmitError::Rejected(response.reason().into()))
         }
     }
 
@@ -534,6 +582,7 @@ impl SubmitTask {
             queue_id,
             sent_copy: None,
             after_send: None,
+            non_delivery: None,
         };
         match after_queue {
             AfterQueue::Nothing => {}
@@ -688,7 +737,44 @@ impl SubmitTask {
         (carried, alias): (Option<ExchangeObject>, Option<u32>),
         keywords: Vec<Keyword>,
     ) -> trc::Result<u32> {
-        let raw = copy.build();
+        self.store_email(
+            account_id,
+            mailbox_id,
+            &copy.build(),
+            (carried, alias),
+            keywords,
+        )
+        .await
+    }
+
+    async fn report_undelivered(&self, undelivered: Undelivered, mail_from: &str) -> NonDelivery {
+        let report = undelivered.build(self.server.core.network.message_id(), mail_from);
+        let report = self
+            .store_email(self.account_id, INBOX_ID, &report, (None, None), Vec::new())
+            .await;
+        if let Err(err) = &report {
+            trc::error!(
+                err.clone()
+                    .span_id(self.session_id)
+                    .account_id(self.account_id)
+                    .details("Failed to file non-delivery report")
+                    .caused_by(trc::location!())
+            );
+        }
+        NonDelivery {
+            report,
+            rejected: undelivered.into_rejected(),
+        }
+    }
+
+    async fn store_email(
+        &self,
+        account_id: u32,
+        mailbox_id: u32,
+        raw: &[u8],
+        (carried, alias): (Option<ExchangeObject>, Option<u32>),
+        keywords: Vec<Keyword>,
+    ) -> trc::Result<u32> {
         let owner = self
             .server
             .exchange_quota_owner(&self.access_token, account_id)
@@ -700,9 +786,9 @@ impl SubmitTask {
         self.server
             .create_email(
                 IngestEmail {
-                    raw_message: &raw,
+                    raw_message: raw,
                     blob_hash: None,
-                    message: MessageParser::new().parse(&raw).as_ref(),
+                    message: MessageParser::new().parse(raw).as_ref(),
                     access_token: target.as_ref().unwrap_or(&self.access_token),
                     mailbox_ids: vec![mailbox_id],
                     keywords,
@@ -732,7 +818,7 @@ impl Envelope {
         raw: &[u8],
         account: &AccountInfo,
         caller: Option<&AccountInfo>,
-        recipients: Recipients,
+        from_name: FromName,
         message_id: impl FnOnce() -> String,
     ) -> Result<Self, SubmitError> {
         let message = MessageParser::new()
@@ -748,38 +834,51 @@ impl Envelope {
                 from = address;
             }
         }
-        let mut sender = None;
-        let mut replaced = SmallVec::new();
+        let mut stripped: SmallVec<Range<usize>, 1> = SmallVec::new();
         for header in headers.all(HeaderName::Sender) {
             let list = header.value().as_address().ok_or(SubmitError::Malformed)?;
             match own_address(&list, account) {
-                Ok(address) => {
-                    if sender.is_none() {
-                        sender = address;
-                    }
-                }
+                Ok(_) => {}
                 Err(SubmitError::SendAsDenied)
                     if caller.is_some_and(|caller| own_address(&list, caller).is_ok()) =>
                 {
-                    replaced.push(header.offset_field() as usize..header.offset_end() as usize);
+                    stripped.push(header.offset_field() as usize..header.offset_end() as usize);
                 }
                 Err(err) => return Err(err),
             }
         }
 
         let mut prefix = Vec::new();
-        let from = match from {
-            Some(from) => from,
+        let mail_from = match from {
+            Some(from) => {
+                if from_name == FromName::Account
+                    && let Some(name) = account
+                        .account
+                        .description
+                        .as_deref()
+                        .filter(|name| !name.trim().is_empty())
+                    && let Some((field, address)) = unnamed_from(&headers)
+                {
+                    prefix.extend_from_slice(b"From: ");
+                    Address::new_address(Some(name), address).write_header(&mut prefix, 6);
+                    stripped.push(field);
+                }
+                from
+            }
             None if headers.contains(HeaderName::From) => return Err(SubmitError::Malformed),
             None => {
                 let primary = account.addresses.first().ok_or(SubmitError::SendAsDenied)?;
                 prefix.extend_from_slice(b"From: ");
-                Address::new_address(account.account.description.as_deref(), primary.as_str())
-                    .write_header(&mut prefix, 6);
+                let name = account
+                    .account
+                    .description
+                    .as_deref()
+                    .filter(|name| !name.trim().is_empty());
+                Address::new_address(name, primary.as_str()).write_header(&mut prefix, 6);
                 primary.to_ascii_lowercase()
             }
         };
-        let mail_from = sender.unwrap_or(from);
+        stripped.sort_unstable_by_key(|range| range.start);
         if !headers.contains(HeaderName::Date) {
             prefix.extend_from_slice(b"Date: ");
             Date::now().write_header(&mut prefix, 6);
@@ -792,34 +891,21 @@ impl Envelope {
 
         let mut rcpt_to = Vec::new();
         let mut invalid = Vec::new();
-        match recipients {
-            Recipients::Headers => {
-                for list in headers
-                    .all_to()
-                    .chain(headers.all_cc())
-                    .chain(headers.all_bcc())
-                {
-                    for mailbox in list.mailboxes() {
-                        match mailbox.address().and_then(sanitize_envelope_address) {
-                            Some(address) => rcpt_to.push(address),
-                            None => invalid.push(RejectedRecipient::invalid(
-                                mailbox
-                                    .address()
-                                    .or(mailbox.name())
-                                    .unwrap_or_default()
-                                    .into(),
-                            )),
-                        }
-                    }
-                }
-            }
-            Recipients::Explicit(addresses) => {
-                rcpt_to.reserve(addresses.len());
-                for address in addresses {
-                    match sanitize_envelope_address(&address) {
-                        Some(address) => rcpt_to.push(address),
-                        None => invalid.push(RejectedRecipient::invalid(address.into_boxed_str())),
-                    }
+        for list in headers
+            .all_to()
+            .chain(headers.all_cc())
+            .chain(headers.all_bcc())
+        {
+            for mailbox in list.mailboxes() {
+                match mailbox.address().and_then(sanitize_envelope_address) {
+                    Some(address) => rcpt_to.push(address),
+                    None => invalid.push(RejectedRecipient::invalid(
+                        mailbox
+                            .address()
+                            .or(mailbox.name())
+                            .unwrap_or_default()
+                            .into(),
+                    )),
                 }
             }
         }
@@ -842,13 +928,13 @@ impl Envelope {
             rcpt_to,
             prefix,
             bcc,
-            sender: replaced,
+            stripped,
             return_receipt: headers.contains(HeaderName::ReturnReceiptTo),
         })
     }
 
     fn into_wire(self, raw: Vec<u8>) -> (Wire, Option<SentCopy>) {
-        if self.prefix.is_empty() && self.bcc.is_empty() && self.sender.is_empty() {
+        if self.prefix.is_empty() && self.bcc.is_empty() && self.stripped.is_empty() {
             let wire = Wire {
                 mail_from: self.mail_from,
                 rcpt_to: self.rcpt_to,
@@ -859,11 +945,11 @@ impl Envelope {
         }
         let mut message = Vec::with_capacity(self.prefix.len() + raw.len());
         message.extend_from_slice(&self.prefix);
-        if self.sender.is_empty() {
+        if self.stripped.is_empty() {
             extend_without(&mut message, &raw, &self.bcc);
         } else {
-            let mut removed: SmallVec<[Range<usize>; 2]> =
-                self.bcc.iter().chain(&self.sender).cloned().collect();
+            let mut removed: SmallVec<Range<usize>, 2> =
+                self.bcc.iter().chain(&self.stripped).cloned().collect();
             removed.sort_unstable_by_key(|range| range.start);
             extend_without(&mut message, &raw, &removed);
         }
@@ -873,7 +959,7 @@ impl Envelope {
             message,
             return_receipt: self.return_receipt,
         };
-        let retained = if self.sender.is_empty() {
+        let retained = if self.stripped.is_empty() {
             let draft = if self.prefix.is_empty() {
                 DraftCopy::Unchanged
             } else {
@@ -886,7 +972,7 @@ impl Envelope {
             }
         } else {
             let mut kept = Vec::with_capacity(raw.len());
-            extend_without(&mut kept, &raw, &self.sender);
+            extend_without(&mut kept, &raw, &self.stripped);
             SentCopy {
                 prefix: self.prefix,
                 raw: kept,
@@ -897,7 +983,7 @@ impl Envelope {
     }
 }
 
-fn extend_without(out: &mut Vec<u8>, raw: &[u8], removed: &[Range<usize>]) {
+pub(crate) fn extend_without(out: &mut Vec<u8>, raw: &[u8], removed: &[Range<usize>]) {
     let mut position = 0;
     for range in removed {
         if let Some(kept) = raw.get(position..range.start) {
@@ -969,6 +1055,28 @@ impl Disposition {
             },
         }
     }
+}
+
+fn unnamed_from<'m>(headers: &Headers<'m>) -> Option<(Range<usize>, &'m str)> {
+    let mut fields = headers.all(HeaderName::From);
+    let (Some(field), None) = (fields.next(), fields.next()) else {
+        return None;
+    };
+    let list = field.value().as_address()?;
+    if list.has_groups() {
+        return None;
+    }
+    let mut mailboxes = list.mailboxes();
+    let (Some(mailbox), None) = (mailboxes.next(), mailboxes.next()) else {
+        return None;
+    };
+    if mailbox.name().is_some_and(|name| !name.trim().is_empty()) {
+        return None;
+    }
+    Some((
+        field.offset_field() as usize..field.offset_end() as usize,
+        mailbox.address()?,
+    ))
 }
 
 fn own_address(

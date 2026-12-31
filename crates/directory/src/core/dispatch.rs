@@ -1,12 +1,12 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
  * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
  */
 
 use crate::{
     Account, Credentials, Directory, Recipient,
-    backend::oidc::{ExternalToken, OidcDiscovery, TokenContext},
+    backend::oidc::{ExternalToken, OidcDiscovery, OpenIdDirectory, TokenContext},
     core::verifier::PasswordVerifier,
 };
 use registry::schema::enums::DirectoryType;
@@ -81,6 +81,13 @@ impl Directory {
     pub async fn oidc_discovery_document(&self) -> Option<Arc<OidcDiscovery>> {
         match &self {
             Directory::OpenId(directory) => directory.discovery().await,
+            _ => None,
+        }
+    }
+
+    pub fn openid(&self) -> Option<&OpenIdDirectory> {
+        match &self {
+            Directory::OpenId(directory) => Some(directory),
             _ => None,
         }
     }

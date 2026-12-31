@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
  * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
  */
@@ -310,6 +310,19 @@ impl EncodedMetadata {
             kinds: view.kinds(),
             entries: view.len(),
         })
+    }
+
+    pub fn from_view_without_jmap(view: &MetadataView<'_>) -> Option<Self> {
+        let kinds = view.kinds();
+        if !kinds.intersects(MetadataKinds::JMAP) {
+            return Self::from_view(view);
+        }
+        if kinds.without(MetadataKinds::JMAP).is_empty() {
+            return None;
+        }
+        let mut builder = MetadataBuilder::from_view(view);
+        builder.clear_jmap();
+        builder.encode()
     }
 
     pub fn as_bytes(&self) -> &[u8] {

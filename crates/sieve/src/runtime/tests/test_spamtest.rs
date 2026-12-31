@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
  * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
  */
@@ -88,9 +88,7 @@ impl<'x> Context<'x> {
             )?,
         };
 
-        if !captured_values.is_empty() {
-            self.set_match_variables(captured_values);
-        }
+        self.set_match_variables(&match_type, result, captured_values);
 
         Ok(TestResult::Bool(result ^ test.is_not))
     }
@@ -101,10 +99,7 @@ impl<'x> Context<'x> {
             tag::REGEX => Pattern::Regex(rec.c),
             _ => Pattern::Dynamic,
         };
-        Ok(Key {
-            value: self.eval_value(script, rec)?,
-            pattern,
-        })
+        Ok(Key::new(self.eval_value(script, rec)?, pattern))
     }
 }
 

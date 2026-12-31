@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
  * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
  */
@@ -38,6 +38,12 @@ pub trait MessageCacheFetch: Sync + Send {
     ) -> impl Future<Output = trc::Result<Option<Arc<MessageStoreCache>>>> + Send;
 
     fn fresh_messages(&self, account_id: u32) -> Option<Arc<MessageStoreCache>>;
+
+    fn get_messages_at(
+        &self,
+        account_id: u32,
+        min_change_id: u64,
+    ) -> impl Future<Output = trc::Result<Arc<MessageStoreCache>>> + Send;
 
     fn get_current_messages(
         &self,
@@ -80,7 +86,11 @@ impl MessageCacheFetch for Server {
         revalidate_messages(self, account_id, cache).await
     }
 
-    async fn get_current_messages(&self, account_id: u32) -> trc::Result<Arc<MessageStoreCache>> {
+    async fn get_messages_at(
+        &self,
+        account_id: u32,
+        min_change_id: u64,
+    ) -> trc::Result<Arc<MessageStoreCache>> {
         let cache = match self.inner.cache.resident_messages(account_id) {
             Some(cache) => cache,
             None => match load_cache(self, account_id).await? {
@@ -88,9 +98,16 @@ impl MessageCacheFetch for Server {
                 LoadedCache::Built(cache) => return Ok(cache),
             },
         };
+        if cache.last_change_id >= min_change_id {
+            return revalidate_messages(self, account_id, cache).await;
+        }
         let verified_after = self.inner.cache.revalidate.now();
         self.refresh_messages(account_id, cache, Instant::now(), Some(verified_after))
             .await
+    }
+
+    async fn get_current_messages(&self, account_id: u32) -> trc::Result<Arc<MessageStoreCache>> {
+        self.get_messages_at(account_id, u64::MAX).await
     }
 
     async fn refresh_messages(

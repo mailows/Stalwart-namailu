@@ -1,7 +1,7 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
- * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
+ * SPDX-License-Identifier: AGPL-3.0-only
  */
 
 use super::{ResponseMessage, Status};
@@ -10,7 +10,7 @@ use crate::{
         address::EmailAddress,
         generated::{FreeBusyView, SuggestionDayResult},
         timezone::TimeZoneDefinition,
-        value::{EwsValue, M, T},
+        value::{DEFAULT_NAMESPACES, EwsValue, M, T},
     },
     xml::{XmlWrite, XmlWriter},
 };
@@ -37,40 +37,42 @@ pub struct GetUserAvailabilityResponse<'x> {
 
 impl XmlWrite for GetUserAvailabilityResponse<'_> {
     fn write(&self, w: &mut XmlWriter<'_>) {
-        w.start(M, "GetUserAvailabilityResponse");
-        if !self.free_busy.is_empty() {
-            w.start(M, "FreeBusyResponseArray");
-            for response in &self.free_busy {
-                w.start(M, "FreeBusyResponse");
-                response.status.start(w, STATUS_ELEMENT);
+        w.with_default_namespaces(DEFAULT_NAMESPACES, |w| {
+            w.start(M, "GetUserAvailabilityResponse");
+            if !self.free_busy.is_empty() {
+                w.start(M, "FreeBusyResponseArray");
+                for response in &self.free_busy {
+                    w.start(M, "FreeBusyResponse");
+                    response.status.start(w, STATUS_ELEMENT);
+                    w.end(M, STATUS_ELEMENT);
+                    if let Some(view) = response
+                        .view
+                        .as_ref()
+                        .filter(|_| response.status.allows_body())
+                    {
+                        w.start(M, "FreeBusyView");
+                        view.write_children(w);
+                        w.end(M, "FreeBusyView");
+                    }
+                    w.end(M, "FreeBusyResponse");
+                }
+                w.end(M, "FreeBusyResponseArray");
+            }
+            if let Some(suggestions) = &self.suggestions {
+                w.start(M, "SuggestionsResponse");
+                suggestions.status.start(w, STATUS_ELEMENT);
                 w.end(M, STATUS_ELEMENT);
-                if let Some(view) = response
-                    .view
-                    .as_ref()
-                    .filter(|_| response.status.allows_body())
-                {
-                    w.start(M, "FreeBusyView");
-                    view.write_children(w);
-                    w.end(M, "FreeBusyView");
+                if suggestions.status.allows_body() {
+                    w.start(M, "SuggestionDayResultArray");
+                    for day in &suggestions.days {
+                        day.write(w, "SuggestionDayResult");
+                    }
+                    w.end(M, "SuggestionDayResultArray");
                 }
-                w.end(M, "FreeBusyResponse");
+                w.end(M, "SuggestionsResponse");
             }
-            w.end(M, "FreeBusyResponseArray");
-        }
-        if let Some(suggestions) = &self.suggestions {
-            w.start(M, "SuggestionsResponse");
-            suggestions.status.start(w, STATUS_ELEMENT);
-            w.end(M, STATUS_ELEMENT);
-            if suggestions.status.allows_body() {
-                w.start(M, "SuggestionDayResultArray");
-                for day in &suggestions.days {
-                    day.write(w, "SuggestionDayResult");
-                }
-                w.end(M, "SuggestionDayResultArray");
-            }
-            w.end(M, "SuggestionsResponse");
-        }
-        w.end(M, "GetUserAvailabilityResponse");
+            w.end(M, "GetUserAvailabilityResponse");
+        });
     }
 }
 

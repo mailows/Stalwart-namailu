@@ -1,11 +1,12 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
- * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
+ * SPDX-License-Identifier: AGPL-3.0-only
  */
 
 use super::{
-    RANGE_CHARGE, SyncConfig, SyncContext, SyncPhase, TagFilter, TransferContext, state_charge,
+    RANGE_CHARGE, SyncConfig, SyncContext, SyncPhase, TagFilter, TransferContext, kept::KeptSeries,
+    state_charge,
 };
 use crate::{
     folders::{FolderContents, FolderNode, FolderWriteError, FolderWrites},
@@ -13,6 +14,7 @@ use crate::{
         emsmdb::{
             access::ViewRights,
             execute::{RopContext, RopError, RopResult},
+            message::edit::GroupwareContainer,
             read_flags::{ReadChange, ReadScope, ReadTargets},
             state::{FolderObject, ServerObject, TransferKind, mail_container},
             store::StoreGuids,
@@ -23,7 +25,9 @@ use crate::{
 use common::cache::exchange::{ExchangeAccountCache, GroupwareAliases, GroupwarePlacement};
 use email::cache::email::MessageCacheAccess;
 use exchange_proto::{
-    ics::{IcsLimits, IcsState, IdSet, ReplKey, StateUpload, SyncKind, fx::StringMode},
+    ics::{
+        IcsLimits, IcsState, IdSet, Pcl, PclOrder, ReplKey, StateUpload, SyncKind, fx::StringMode,
+    },
     ids::{Eid, Gid, ReplGuid, ReplId},
     mapi::{
         ErrorCode,
@@ -56,10 +60,12 @@ const ALIAS_CHARGE: u64 = 64;
 #[derive(Debug, Default)]
 pub struct Imported {
     seen: IdSet,
+    unseen: IdSet,
     seen_fai: IdSet,
     given: IdSet,
     deleted: IdSet,
     aliases: GroupwareAliases,
+    kept: KeptSeries,
     id_counter: i64,
 }
 
@@ -67,6 +73,7 @@ impl Imported {
     pub fn merged(&self, uploaded: &IcsState) -> IcsState {
         let mut state = uploaded.clone();
         state.seen.union_with(&self.seen);
+        state.seen.difference_with(&self.unseen);
         state.seen_fai.union_with(&self.seen_fai);
         state.given.union_with(&self.given);
         state.given.difference_with(&self.deleted);
@@ -77,6 +84,7 @@ impl Imported {
         let ranges = self
             .seen
             .total_ranges()
+            .saturating_add(self.unseen.total_ranges())
             .saturating_add(self.seen_fai.total_ranges())
             .saturating_add(self.given.total_ranges())
             .saturating_add(self.deleted.total_ranges());
@@ -88,6 +96,7 @@ impl Imported {
                     .unwrap_or(u64::MAX)
                     .saturating_mul(ALIAS_CHARGE),
             )
+            .saturating_add(self.kept.charge())
     }
 }
 
@@ -234,8 +243,8 @@ impl RopContext<'_, '_> {
         let view = self.mailbox(folder.mailbox_id).await?;
         let guids = StoreGuids::new(view.exchange.store_instance, folder.mailbox_id);
         let key = ReplKey::Guid(guids.replica);
-        let mut read: SmallVec<[u32; 16]> = SmallVec::new();
-        let mut unread: SmallVec<[u32; 16]> = SmallVec::new();
+        let mut read: SmallVec<u32, 16> = SmallVec::new();
+        let mut unread: SmallVec<u32, 16> = SmallVec::new();
         for state in request.message_read_states.iter() {
             let Some(document_id) = guids
                 .local_id(state.message_id)
@@ -317,8 +326,10 @@ impl RopContext<'_, '_> {
         let (staged, folder) = self.collector(rop, kind)?;
         let view = self.mailbox(folder.mailbox_id).await?;
         let guids = StoreGuids::new(view.exchange.store_instance, folder.mailbox_id);
-        let mut ids = SmallVec::<[Eid; 16]>::new();
-        let mut nodes = SmallVec::<[FolderNode; 16]>::new();
+        let replicas = view.replicas();
+        let groupware = GroupwareContainer::of(folder.counter).is_some();
+        let mut ids = SmallVec::<Eid, 16>::new();
+        let mut nodes = SmallVec::<FolderNode, 16>::new();
         for (_, value) in request.property_values.iter() {
             let PropValue::Mv(keys) = value else {
                 return Err(RopError::Code(ErrorCode::INVALID_PARAM));
@@ -337,26 +348,45 @@ impl RopContext<'_, '_> {
                 }
             } else {
                 ids.extend(
-                    keys.filter_map(|key| guids.local_id(key))
-                        .map(MapiId::to_eid),
+                    keys.filter_map(Gid::from_wire)
+                        .filter_map(|gid| replicas.eid(gid))
+                        .filter(|eid| match eid.replid {
+                            ReplId::LOCAL => MapiId::from_eid(*eid).is_some(),
+                            _ => groupware && MapiId::item_key(*eid).is_some(),
+                        }),
                 );
             }
         }
         if ids.is_empty() {
             return self.respond_empty(rop, index);
         }
+        let mut kept = KeptSeries::default();
         if hierarchy {
             self.destroy_folders(folder.mailbox_id, &nodes).await?;
         } else {
-            self.remove_message_ids(folder.mailbox_id, folder.counter, &ids)
-                .await?;
+            self.remove_message_ids(
+                folder.mailbox_id,
+                folder.counter,
+                &ids,
+                Some((staged, &mut kept)),
+            )
+            .await?;
         }
         self.record_import(staged, |imported| {
-            let deleted = imported.deleted.get_mut(ReplKey::Guid(guids.replica));
-            for eid in &ids {
-                deleted.insert(eid.counter);
+            for gid in ids.iter().filter_map(|eid| replicas.gid(*eid)) {
+                imported
+                    .deleted
+                    .get_mut(ReplKey::Guid(gid.guid))
+                    .insert(gid.counter);
             }
         })?;
+        if !kept.is_empty()
+            && self
+                .record_import(staged, |imported| imported.kept.append(kept))
+                .is_err()
+        {
+            self.record_import(staged, |imported| imported.kept.clear())?;
+        }
         self.respond_empty(rop, index)
     }
 
@@ -412,7 +442,7 @@ impl RopContext<'_, '_> {
         })
     }
 
-    pub(super) fn collector_seen(
+    pub(in crate::mapi::emsmdb) fn collector_seen(
         &mut self,
         collector: u32,
         guid: ReplGuid,
@@ -420,6 +450,19 @@ impl RopContext<'_, '_> {
     ) -> Result<bool, RopError> {
         let context = self.sync_context(collector)?;
         Ok(collector_seen(context, ReplKey::Guid(guid), cn))
+    }
+
+    pub(super) fn upload_order(
+        &mut self,
+        collector: u32,
+        guid: ReplGuid,
+        cn: ChangeNumber,
+        pcl: &Pcl,
+    ) -> Result<PclOrder, RopError> {
+        if self.collector_seen(collector, guid, cn)? {
+            return Ok(PclOrder::Newer);
+        }
+        Ok(pcl.compare(&Pcl::from_xid(cn.xid(guid))))
     }
 
     pub(super) async fn below_id_counter(
@@ -464,7 +507,7 @@ impl RopContext<'_, '_> {
         &mut self,
         collector: u32,
         change_id: Option<u64>,
-        item: Option<MapiId>,
+        item: Option<Gid>,
         (guid, space): (ReplGuid, ChangeSpace),
     ) -> Result<(), RopError> {
         let cn = change_id.and_then(|change_id| space.cn(change_id));
@@ -481,9 +524,26 @@ impl RopContext<'_, '_> {
             if let Some(item) = item {
                 imported
                     .given
-                    .get_mut(ReplKey::Guid(guid))
-                    .insert(item.to_eid().counter);
+                    .get_mut(ReplKey::Guid(item.guid))
+                    .insert(item.counter);
             }
+        })
+    }
+
+    pub(in crate::mapi::emsmdb) fn forget_seen_change(
+        &mut self,
+        collector: u32,
+        change_id: Option<u64>,
+        (guid, space): (ReplGuid, ChangeSpace),
+    ) -> Result<(), RopError> {
+        let Some(cn) = change_id.and_then(|change_id| space.cn(change_id)) else {
+            return Ok(());
+        };
+        self.record_import(collector, |imported| {
+            imported
+                .unseen
+                .get_mut(ReplKey::Guid(guid))
+                .insert(cn.globcnt());
         })
     }
 
@@ -506,6 +566,16 @@ impl RopContext<'_, '_> {
         self.record_import(collector, |imported| {
             imported.aliases.insert(document_id, placement)
         })
+    }
+
+    pub(in crate::mapi::emsmdb) fn kept_series(
+        &mut self,
+        collector: u32,
+    ) -> Option<&mut KeptSeries> {
+        match &mut self.sync_context(collector).ok()?.phase {
+            SyncPhase::Collecting(imported) => Some(&mut imported.kept),
+            _ => None,
+        }
     }
 
     pub(in crate::mapi::emsmdb) fn record_fai_import_change(

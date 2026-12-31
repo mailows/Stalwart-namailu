@@ -1,11 +1,11 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
  * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
  */
 
 use super::MessageCacheFetch;
-use crate::mailbox::{ArchivedMailbox, Mailbox, manage::MailboxFnc};
+use crate::mailbox::{ArchivedMailbox, Mailbox, index::FoldedName, manage::MailboxFnc};
 use common::{
     MailboxCache, MailboxesCache, MessageStoreCache, Server, auth::AccessToken,
     sharing::EffectiveAcl,
@@ -474,6 +474,7 @@ pub trait MailboxCacheAccess {
     fn mailbox_by_folded_path(&self, path: &str) -> Option<&MailboxCache>;
     fn mailbox_by_lowercase_path(&self, lowercase_path: &str) -> Option<&MailboxCache>;
     fn mailbox_by_role(&self, role: &SpecialUse) -> Option<&MailboxCache>;
+    fn mailbox_ids(&self, matches: impl Fn(&MailboxCache) -> bool) -> RoaringBitmap;
     fn shared_mailboxes(
         &self,
         access_token: &AccessToken,
@@ -509,16 +510,20 @@ impl MailboxCacheAccess for MailboxesCache {
     }
 
     fn mailbox_by_lowercase_path(&self, lowercase_path: &str) -> Option<&MailboxCache> {
-        self.items.iter().find(|m| {
-            m.path
-                .chars()
-                .flat_map(char::to_lowercase)
-                .eq(lowercase_path.chars())
-        })
+        let lowercase_path = FoldedName::from_folded(lowercase_path);
+        self.items.iter().find(|m| lowercase_path.matches(&m.path))
     }
 
     fn mailbox_by_role(&self, role: &SpecialUse) -> Option<&MailboxCache> {
         self.items.iter().find(|m| &m.role == role)
+    }
+
+    fn mailbox_ids(&self, matches: impl Fn(&MailboxCache) -> bool) -> RoaringBitmap {
+        self.items
+            .iter()
+            .filter(|m| matches(m))
+            .map(|m| m.document_id)
+            .collect()
     }
 
     fn shared_mailboxes(
@@ -528,17 +533,12 @@ impl MailboxCacheAccess for MailboxesCache {
     ) -> RoaringBitmap {
         let check_acls = check_acls.into();
 
-        RoaringBitmap::from_iter(
-            self.items
-                .iter()
-                .filter(|m| {
-                    m.acls
-                        .as_slice()
-                        .effective_acl(access_token)
-                        .contains_all(check_acls)
-                })
-                .map(|m| m.document_id),
-        )
+        self.mailbox_ids(|m| {
+            m.acls
+                .as_slice()
+                .effective_acl(access_token)
+                .contains_all(check_acls)
+        })
     }
 
     fn mailbox_by_id(&self, id: &u32) -> Option<&MailboxCache> {
@@ -575,6 +575,10 @@ impl MailboxCacheAccess for MessageStoreCache {
 
     fn mailbox_by_role(&self, role: &SpecialUse) -> Option<&MailboxCache> {
         self.mailboxes.mailbox_by_role(role)
+    }
+
+    fn mailbox_ids(&self, matches: impl Fn(&MailboxCache) -> bool) -> RoaringBitmap {
+        self.mailboxes.mailbox_ids(matches)
     }
 
     fn shared_mailboxes(

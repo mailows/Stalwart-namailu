@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
  * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
  */
@@ -7,12 +7,15 @@
 use crate::{
     Server,
     ipc::{BroadcastEvent, RegistryChange},
-    network::acme::{
-        AcmeDnsParameters, AcmeError, AcmeResult, ParsedCert, directory::AcmeRequestBuilder,
+    network::{
+        acme::{
+            AcmeDnsParameters, AcmeError, AcmeResult, ParsedCert, directory::AcmeRequestBuilder,
+        },
+        dns::records::publishes_web_key_host,
     },
 };
 // SPDX-SnippetBegin
-// SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+// SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
 // SPDX-License-Identifier: LicenseRef-SEL
 #[cfg(feature = "enterprise")]
 use crate::network::acme::order::is_within_domain;
@@ -38,6 +41,10 @@ use store::{
     write::now,
 };
 use types::id::Id;
+#[cfg(feature = "enterprise")]
+use utils::outbound::OutboundTarget;
+#[cfg(not(feature = "enterprise"))]
+use utils::outbound::{OutboundAccess, OutboundPolicy};
 
 impl Server {
     pub async fn acme_renew(&self, domain_id: Id) -> AcmeResult<Vec<Task>> {
@@ -47,6 +54,7 @@ impl Server {
                 domain_id
             )));
         };
+        let publishes_web_key_host = publishes_web_key_host(&domain);
         let cert = match domain.certificate_management {
             CertificateManagement::Manual => {
                 return Err(AcmeError::Invalid(
@@ -72,7 +80,18 @@ impl Server {
         let challenge_type = acme_provider.challenge_type;
         let renew_before = acme_provider.renew_before;
         let reuse_key = acme_provider.reuse_key;
-        let request = AcmeRequestBuilder::new(acme_provider).await?;
+        // SPDX-SnippetBegin
+        // SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
+        // SPDX-License-Identifier: LicenseRef-SEL
+        #[cfg(feature = "enterprise")]
+        let access = self.core.network.tenant_trusted_destinations.tenant_access(
+            acme_provider.member_tenant_id.is_some(),
+            OutboundTarget::Url(&acme_provider.directory),
+        );
+        // SPDX-SnippetEnd
+        #[cfg(not(feature = "enterprise"))]
+        let access = OutboundAccess::Policy(OutboundPolicy::Trusted);
+        let request = AcmeRequestBuilder::new(acme_provider, access).await?;
         if let ObjectInner::AcmeProvider(stored) = &provider_object.inner {
             let meta = &request.directory.meta;
             if stored.account_hash_prefix != meta.account_hash_prefix
@@ -111,13 +130,19 @@ impl Server {
                 }
             }
         }
+        let hostnames = cert.subject_alternative_names.into_inner();
+        let web_key_host = hostnames
+            .is_empty()
+            .then(|| format!("openpgpkey.{}", domain.name));
+        let web_key_host = web_key_host.as_deref();
         let domains = request.build_domains(
             self,
             &domain.name,
-            &cert.subject_alternative_names.into_inner(),
+            &hostnames,
+            web_key_host.filter(|_| publishes_web_key_host),
         );
         // SPDX-SnippetBegin
-        // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+        // SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
         // SPDX-License-Identifier: LicenseRef-SEL
         #[cfg(feature = "enterprise")]
         if domain.member_tenant_id.is_some()
@@ -166,10 +191,16 @@ impl Server {
             ));
         }
         let reuse_key_pem = if reuse_key {
-            match self
-                .acme_certificate_by_domains(&domains, now() as i64)
-                .await?
-            {
+            let now = now() as i64;
+            let mut certificate = self
+                .acme_certificate_by_domains(&domains, None, now)
+                .await?;
+            if certificate.is_none() && web_key_host.is_some() {
+                certificate = self
+                    .acme_certificate_by_domains(&domains, web_key_host, now)
+                    .await?;
+            }
+            match certificate {
                 Some(certificate) => certificate
                     .private_key
                     .secret()
@@ -237,7 +268,12 @@ impl Server {
                         let mut default_sans =
                             default_cert.subject_alternative_names.clone().into_inner();
                         default_sans.sort();
-                        if default_sans == new_sans {
+                        let is_tracked = |name: &&String| Some(name.as_str()) != web_key_host;
+                        if default_sans
+                            .iter()
+                            .filter(is_tracked)
+                            .eq(new_sans.iter().filter(is_tracked))
+                        {
                             settings.default_certificate_id = Some(id);
                             if let Err(err) = self
                                 .registry()
@@ -309,9 +345,11 @@ impl Server {
     async fn acme_certificate_by_domains(
         &self,
         domains: &[String],
+        ignored: Option<&str>,
         now: i64,
     ) -> AcmeResult<Option<Certificate>> {
-        let mut wanted = domains.iter().collect::<Vec<_>>();
+        let is_compared = |name: &&String| Some(name.as_str()) != ignored;
+        let mut wanted = domains.iter().filter(is_compared).collect::<Vec<_>>();
         wanted.sort();
         let Some(reference) = wanted.first() else {
             return Ok(None);
@@ -333,6 +371,7 @@ impl Server {
             let mut sans = certificate
                 .subject_alternative_names
                 .iter()
+                .filter(is_compared)
                 .collect::<Vec<_>>();
             sans.sort();
             if sans != wanted {
@@ -356,7 +395,7 @@ impl Server {
         now: u64,
     ) -> AcmeResult<Option<u64>> {
         let now = now as i64;
-        let Some(certificate) = self.acme_certificate_by_domains(domains, now).await? else {
+        let Some(certificate) = self.acme_certificate_by_domains(domains, None, now).await? else {
             return Ok(None);
         };
 

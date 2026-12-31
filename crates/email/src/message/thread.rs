@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
  * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
  */
@@ -38,9 +38,8 @@ impl<'m> ThreadFields<'m> {
         let mut fields = ThreadFields::default();
         let mut date_seen = false;
         for header in message.root_part().headers().iter().rev() {
-            let value = header.value();
             match header.name() {
-                HeaderName::MessageId => value.visit_text(|id| {
+                HeaderName::MessageId => header.value().visit_text(|id| {
                     if !id.is_empty() {
                         if fields.message_id.is_none() {
                             fields.message_id = id.to_string().into();
@@ -49,7 +48,7 @@ impl<'m> ThreadFields<'m> {
                     }
                 }),
                 HeaderName::InReplyTo | HeaderName::References | HeaderName::ResentMessageId => {
-                    value.visit_text(|id| {
+                    header.value().visit_text(|id| {
                         if !id.is_empty() {
                             fields.message_ids.push(xxh3_128(id.as_bytes()));
                             if let Some(local) = common::namailu_relay_id_local(id)
@@ -61,11 +60,12 @@ impl<'m> ThreadFields<'m> {
                     });
                 }
                 HeaderName::Subject if fields.subject.is_empty() => {
-                    fields.subject = subject_thread_name(value);
+                    fields.subject = subject_thread_name(header.value());
                 }
                 HeaderName::Date if !date_seen => {
                     date_seen = true;
-                    fields.sent_at = value
+                    fields.sent_at = header
+                        .value()
                         .as_datetime()
                         .filter(is_valid_date)
                         .map(|date| date.to_timestamp());

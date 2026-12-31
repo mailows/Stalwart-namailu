@@ -1,7 +1,7 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
- * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
+ * SPDX-License-Identifier: AGPL-3.0-only
  */
 
 use super::{
@@ -67,6 +67,12 @@ impl JunkRule {
 }
 
 impl JunkLists {
+    pub fn is_empty(&self) -> bool {
+        self.blocked_senders.is_empty()
+            && self.safe_senders.is_empty()
+            && self.safe_recipients.is_empty()
+    }
+
     pub fn decode(condition: &[u8]) -> Result<Self, RopDecodeError> {
         let mut lists = JunkLists::default();
         if let Some(tree) = RestrictionBytes(skip_named_properties(condition)?).decode(

@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
  * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
  */
@@ -16,7 +16,7 @@ use trc::AddContext;
 use types::collection::Collection;
 
 // SPDX-SnippetBegin
-// SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+// SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
 // SPDX-License-Identifier: LicenseRef-SEL
 #[cfg(feature = "enterprise")]
 use super::ArchivedSieveScript;
@@ -36,7 +36,7 @@ pub trait SieveScriptDelete: Sync + Send {
     ) -> impl Future<Output = trc::Result<bool>> + Send;
 
     // SPDX-SnippetBegin
-    // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+    // SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
     // SPDX-License-Identifier: LicenseRef-SEL
     #[cfg(feature = "enterprise")]
     fn sieve_script_archive(
@@ -67,6 +67,9 @@ impl SieveScriptDelete for Server {
             .await?
         {
             // Delete record
+            let changed_by = self
+                .charged_to(access_token.changed_by(), account_id)
+                .await?;
             let script = obj_
                 .to_unarchived::<SieveScript>()
                 .caused_by(trc::location!())?;
@@ -75,7 +78,7 @@ impl SieveScriptDelete for Server {
                 .with_collection(Collection::SieveScript);
             if !script.inner.metadata_kinds().is_empty() {
                 self.preload_container_cleanup(
-                    access_token.changed_by(),
+                    changed_by,
                     account_id,
                     Collection::SieveScript,
                     &RoaringBitmap::from_iter([document_id]),
@@ -85,7 +88,7 @@ impl SieveScriptDelete for Server {
                 .release_or_assert_absent(batch, account_id, document_id);
             }
             // SPDX-SnippetBegin
-            // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+            // SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
             // SPDX-License-Identifier: LicenseRef-SEL
             #[cfg(feature = "enterprise")]
             self.sieve_script_archive(batch, account_id, script.inner);
@@ -95,7 +98,7 @@ impl SieveScriptDelete for Server {
                 .custom(
                     ObjectIndexBuilder::<_, ()>::new()
                         .with_current(script)
-                        .with_changed_by(access_token.changed_by()),
+                        .with_changed_by(changed_by),
                 )
                 .caused_by(trc::location!())?
                 .commit_point();
@@ -107,7 +110,7 @@ impl SieveScriptDelete for Server {
     }
 
     // SPDX-SnippetBegin
-    // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+    // SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
     // SPDX-License-Identifier: LicenseRef-SEL
     #[cfg(feature = "enterprise")]
     fn sieve_script_archive(

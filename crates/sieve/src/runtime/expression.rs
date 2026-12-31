@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
  * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
  */
@@ -84,8 +84,12 @@ impl<'x> Context<'x> {
                 tag::CALL => {
                     let num_args = rec.c as usize;
                     let start = self.expr_stack.len().saturating_sub(num_args);
-                    if let Some(fnc) = self.runtime.functions.get(rec.d as usize) {
-                        let result = (fnc)(self, &self.expr_stack[start..]);
+                    if let Some((fnc, min_args)) = self.runtime.functions.get(rec.d as usize) {
+                        let arguments = &self.expr_stack[start..];
+                        if arguments.len() < *min_args as usize {
+                            return Err(RuntimeError::InvalidBytecode);
+                        }
+                        let result = (fnc)(self, arguments);
                         self.expr_stack.truncate(start);
                         let result = self.intern(result);
                         self.expr_stack.push(result);
@@ -288,7 +292,7 @@ impl<'x> Variable<'x> {
             }
             Variable::Integer(n) => Variable::Integer(*n),
             Variable::Float(n) => Variable::Float(*n),
-            Variable::Array(l) => Variable::Integer(l.is_empty() as i64),
+            Variable::Array(l) => Variable::Integer(!l.is_empty() as i64),
             _ => Variable::Integer(0),
         }
     }

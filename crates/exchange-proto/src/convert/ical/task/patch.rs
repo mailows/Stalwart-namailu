@@ -1,7 +1,7 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
- * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
+ * SPDX-License-Identifier: AGPL-3.0-only
  */
 
 use calcard::{
@@ -15,7 +15,7 @@ use calcard::{
     },
 };
 use jiff::{Span, Timestamp, civil::Date, tz::TimeZone};
-use smallvec::smallvec;
+use smallvec::SmallVec;
 
 use super::{
     DEFERRED, PERCENT_COMPLETE, PERCENT_DONE, STATUS_EXTENSION, TASK_COMPLETE, TASK_DATE_COMPLETED,
@@ -29,7 +29,10 @@ use crate::{
         blob::TaskRecur,
         ical::{
             eas::{is_display_alarm, set_reminder},
-            patch::{TimeTarget, remove_other, set_text, set_value},
+            patch::{
+                TimeTarget, derive_descriptions, remove_other, set_html_description, set_text,
+                set_value,
+            },
             props::{
                 CDO_IMPORTANCE_NAME, COMMON_END, COMMON_START, Lid, PERSONAL_CLASS, REMINDER_DELTA,
                 REMINDER_SET, REMINDER_SIGNAL_TIME, REMINDER_TIME, importance, sensitivity,
@@ -87,7 +90,9 @@ fn field(key: PropKeyRef<'_>) -> Option<Field> {
             tags::BODY => Field::Body,
             tags::SENSITIVITY => Field::Sensitivity,
             tags::IMPORTANCE => Field::Importance,
-            tags::SUBJECT_PREFIX | tags::NORMALIZED_SUBJECT | tags::MESSAGE_CLASS => Field::Derived,
+            tags::SUBJECT_PREFIX | tags::NORMALIZED_SUBJECT | tags::MESSAGE_CLASS | tags::HTML => {
+                Field::Derived
+            }
             _ => return None,
         }),
         PropKeyRef::Lid { set, lid } => LID_FIELDS
@@ -146,6 +151,7 @@ pub(crate) fn task(
     ical: &mut ICalendar,
     changes: &PropBag,
     now: Timestamp,
+    zone: Tz,
 ) -> Result<PatchReport, ConvertError> {
     let series =
         Series::of(ical, ICalendarComponentType::VTodo).ok_or(ConvertError::Unsupported)?;
@@ -177,8 +183,10 @@ pub(crate) fn task(
     let mut reminder_time = None;
     let mut recurrence = Recurrence::default();
     let mut pending_due = None;
+    let html = changes.text(tags::HTML);
     for (key, value) in changes.iter() {
         let applied = match (field(key.as_ref()), value) {
+            (Some(Field::Body), _) if html.is_some() => true,
             (Some(Field::Recurring), OwnedPropValue::Bool(recurring)) => {
                 recurrence.cleared |= !*recurring;
                 true
@@ -222,6 +230,9 @@ pub(crate) fn task(
     {
         set_text(component, ICalendarProperty::Summary, &subject);
     }
+    if let Some(html) = html {
+        set_html_description(component, html, changes.text(tags::BODY));
+    }
     if let Some(due) = pending_due {
         materialize_due(component, due);
     }
@@ -241,7 +252,8 @@ pub(crate) fn task(
         (None, Some(_)) if current.reminder => Some(true),
         (set, _) => set,
     };
-    set_reminder(ical, reminder_set, reminder_time, None)?;
+    set_reminder(ical, reminder_set, reminder_time, None, zone)?;
+    derive_descriptions(ical);
     Ok(report)
 }
 
@@ -270,7 +282,7 @@ fn set_recurrence(
     target: usize,
     edit: RecurrenceEdit<'_>,
 ) -> Result<(), ConvertError> {
-    let rule = match edit {
+    let (rule, shift) = match edit {
         RecurrenceEdit::Set(blob) => {
             let recur = TaskRecur::decode(blob, &BlobLimits::DEFAULT)
                 .map_err(|_| ConvertError::Unsupported)?;
@@ -283,15 +295,31 @@ fn set_recurrence(
             let rule = recur
                 .to_rrule(anchor)
                 .map_err(|_| ConvertError::Unsupported)?;
+            let shift = anchor.pattern_shift(&rule);
+            let (rule, anchor) = match shift {
+                Some(shift) => {
+                    let anchor = anchor.shifted(shift).ok_or(ConvertError::Unsupported)?;
+                    (
+                        recur
+                            .to_rrule(anchor)
+                            .map_err(|_| ConvertError::Unsupported)?,
+                        anchor,
+                    )
+                }
+                None => (rule, anchor),
+            };
             TaskRecur::from_rrule(&rule, anchor).map_err(|_| ConvertError::Unsupported)?;
-            Some(rule)
+            (Some(rule), shift)
         }
-        RecurrenceEdit::End | RecurrenceEdit::Clear => None,
+        RecurrenceEdit::End | RecurrenceEdit::Clear => (None, None),
     };
     let component = ical
         .components
         .get_mut(target)
         .ok_or(ConvertError::Unsupported)?;
+    if let Some(shift) = shift {
+        shift_start_due(component, shift);
+    }
     if matches!(edit, RecurrenceEdit::End) {
         for value in component
             .entries
@@ -316,7 +344,7 @@ fn set_recurrence(
         component.entries.push(ICalendarEntry {
             name: ICalendarProperty::Rrule,
             params: Vec::new(),
-            values: smallvec![ICalendarValue::RecurrenceRule(Box::new(rule))],
+            values: SmallVec::from([ICalendarValue::RecurrenceRule(Box::new(rule))]),
         });
     }
     Ok(())
@@ -482,7 +510,7 @@ fn apply(
                 component.entries.push(ICalendarEntry {
                     name: ICalendarProperty::Other(STATUS_EXTENSION.into()),
                     params: Vec::new(),
-                    values: smallvec![ICalendarValue::Text(extension.into())],
+                    values: SmallVec::from([ICalendarValue::Text(extension.into())]),
                 });
             }
         }
@@ -635,6 +663,14 @@ fn drop_duration(component: &mut ICalendarComponent, current: &Current, keep_due
     if keep_due && let Some(due) = &current.implied_due {
         component.entries.push(due.clone());
     }
+}
+
+pub(in crate::convert::ical) fn shift_start_due(component: &mut ICalendarComponent, shift: Span) {
+    shift_dates(
+        component,
+        &[ICalendarProperty::Dtstart, ICalendarProperty::Due],
+        shift,
+    );
 }
 
 pub(super) fn shift_dates(

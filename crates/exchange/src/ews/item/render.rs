@@ -1,13 +1,12 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
- * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
+ * SPDX-License-Identifier: AGPL-3.0-only
  */
 
 use super::{
     EmailIds, MailItem,
-    attachment::attachment_list,
-    create::{DISPOSITION_NOTIFICATION_TO, RETURN_RECEIPT_TO},
+    attachment::{attachment_list, message_signing},
     fields::{ItemFieldSet, ShapeUse},
     props::{ItemProp, is_carried},
     rows::MailRows,
@@ -16,6 +15,7 @@ use super::{
 use crate::{
     eas::convert::{
         body::{TextKind, message_text_body},
+        compose::{DISPOSITION_NOTIFICATION_TO, RETURN_RECEIPT_TO},
         flag::{
             FLAG_STATUS_ACTIVE, FLAG_STATUS_COMPLETE, FlagKeys, StoredFlags, StoredMail,
             rendered_flag,
@@ -25,7 +25,7 @@ use crate::{
         calendar::invitation::{MeetingMethod, meeting_part, within_limit},
         delegate::Principal,
         filter::PropValue,
-        folder::{folder_id, props::change_time},
+        folder::folder_id,
     },
     folders::FolderNode,
     mail::AccountCategories,
@@ -55,7 +55,11 @@ use email::{
 };
 use exchange_proto::{
     common::time::UtcSeconds,
-    convert::{conversation::ConversationIndex, ical::reply_class},
+    convert::{
+        conversation::ConversationIndex,
+        ical::reply_class,
+        mime::{Signing, split_subject},
+    },
     eas::{commands::appdata::email::EmailFlag, types::EasDateTime},
     ews::{
         html::HtmlFilter,
@@ -76,7 +80,9 @@ use exchange_proto::{
     mapi::prop::{OwnedPropValue, PropType},
 };
 use jiff::Timestamp;
-use std::{borrow::Cow, ops::Deref};
+use mail_parser::{AddressList, HeaderForm};
+use memchr::memmem;
+use std::{borrow::Cow, fmt::Write, ops::Deref};
 use store::{ValueKey, roaring::RoaringBitmap};
 use trc::AddContext;
 use types::{
@@ -485,7 +491,10 @@ impl<'c> LoadedMail<'c> {
     fn reply_part<'m>(&self, meta: &'m ArchivedMessageMetadata) -> Option<PartView<'m>> {
         let limit = self.reply_limit?;
         meeting_part(meta)
-            .filter(|(method, part)| *method == MeetingMethod::Reply && within_limit(part, limit))
+            .filter(|(method, part)| {
+                matches!(method, MeetingMethod::Reply | MeetingMethod::Counter)
+                    && within_limit(part, limit)
+            })
             .map(|(_, part)| part)
     }
 
@@ -522,7 +531,9 @@ impl<'c> LoadedMail<'c> {
     pub fn value<'x>(&'x self, view: &'x MailView<'x>, prop: ItemProp) -> Option<PropValue<'x>> {
         Some(match prop {
             ItemProp::Size => PropValue::Int(i64::from(self.size)),
-            ItemProp::Received => PropValue::Time(timestamp(seconds(self.received_at))?),
+            ItemProp::Received | ItemProp::LastModified => {
+                PropValue::Time(timestamp(seconds(self.received_at))?)
+            }
             ItemProp::Sent => PropValue::Time(timestamp(self.sent_at)?),
             ItemProp::IsRead => PropValue::Bool(self.has_keyword(SEEN)),
             ItemProp::ImapUid => PropValue::Int(i64::from(self.uid?)),
@@ -539,7 +550,6 @@ impl<'c> LoadedMail<'c> {
                     None => return None,
                 })
             }
-            ItemProp::LastModified => return change_time(self.change_id),
             ItemProp::ContentClass => PropValue::Text(CONTENT_CLASS),
             ItemProp::ImapDeleted => {
                 if !self.has_keyword(DELETED) {
@@ -562,6 +572,14 @@ impl<'c> LoadedMail<'c> {
                 PropValue::Int(flags)
             }
             ItemProp::Subject => PropValue::Text(view.meta?.root().envelope().subject()?),
+            ItemProp::NormalizedSubject => PropValue::Text(
+                view.meta?
+                    .root()
+                    .envelope()
+                    .subject()
+                    .map_or("", |subject| split_subject(subject).1),
+            ),
+            ItemProp::Preview => PropValue::Text(view.meta?.preview().trim_end()),
             ItemProp::ItemClass => PropValue::Text(view.item_class()?),
             ItemProp::HasAttachments => PropValue::Bool(view.has_attachments()),
             ItemProp::Importance => PropValue::Text(view.importance().as_str()),
@@ -598,26 +616,31 @@ impl<'x> MailView<'x> {
             headers,
             to_text: None,
             cc_text: None,
-            kind: MailKind::Message,
+            kind: MailKind::Message(Signing::None),
             stored_class: mail
                 .stored
                 .as_ref()
                 .and_then(|stored| stored.message_class.as_deref()),
         };
         view.kind = match meta.and_then(meeting_part) {
-            None => MailKind::Message,
+            None => {
+                MailKind::Message(meta.map_or(Signing::None, |meta| message_signing(meta.root())))
+            }
             Some((MeetingMethod::Request, _)) => MailKind::MeetingRequest,
             Some((MeetingMethod::Cancel, _)) => MailKind::MeetingCancellation,
-            Some((MeetingMethod::Reply, part)) => {
+            Some((MeetingMethod::Reply | MeetingMethod::Counter, part)) => {
                 MailKind::MeetingResponse(match mail.reply_limit {
                     None => None,
-                    Some(limit) if !within_limit(&part, limit) => Some(reply_class(None)),
+                    Some(limit) if !within_limit(&part, limit) => Some(reply_class(None, None)),
                     Some(_) => {
                         let text = view
                             .source(mail)
                             .and_then(|(meta, raw)| meta.source(part.message(), raw))
                             .and_then(|source| part.text(&source));
-                        Some(reply_class(text.as_ref().map(|text| text.text.as_ref())))
+                        Some(reply_class(
+                            text.as_ref().map(|text| text.text.as_ref()),
+                            view.sender_address(),
+                        ))
                     }
                 })
             }
@@ -672,6 +695,12 @@ impl<'x> MailView<'x> {
         self.meta?.root().envelope().in_reply_to().last_bracketed()
     }
 
+    fn sender_address(&self) -> Option<&'x str> {
+        self.addresses(AddressHeader::From)?
+            .mailboxes()
+            .find_map(|mailbox| mailbox.address)
+    }
+
     pub(super) fn sender_name(&self) -> Option<&'x str> {
         self.addresses(AddressHeader::From)?
             .mailboxes()
@@ -701,8 +730,19 @@ impl<'x> MailView<'x> {
     }
 
     pub(super) fn has_attachments(&self) -> bool {
-        self.meta
-            .is_some_and(|meta| meta.root().attachments().next().is_some())
+        self.signing() != Signing::None
+            || self
+                .meta
+                .is_some_and(|meta| meta.root().attachments().next().is_some())
+    }
+
+    pub(super) fn signing(&self) -> Signing {
+        match self.kind {
+            MailKind::Message(signing) => signing,
+            MailKind::MeetingRequest
+            | MailKind::MeetingResponse(_)
+            | MailKind::MeetingCancellation => Signing::None,
+        }
     }
 
     fn header(&self, name: &str) -> Option<&'x [u8]> {
@@ -791,6 +831,9 @@ pub(crate) fn render<'x>(
             mail.change_id,
         ));
     }
+    if fields.has(ItemFieldSet::EFFECTIVE_RIGHTS) {
+        item.effective_rights = Some(ids.effective_rights(mail.item.mailbox_id));
+    }
     if fields.has(ItemFieldSet::CLASS) {
         item.item_class = view.item_class().map(Cow::Borrowed);
     }
@@ -843,9 +886,16 @@ pub(crate) fn render<'x>(
         item.has_attachments = Some(view.has_attachments());
     }
     if fields.has(ItemFieldSet::ATTACHMENTS) {
-        item.attachments = view
-            .meta
-            .and_then(|meta| attachment_list(ids, mail.item, meta.root(), None, mail.received()));
+        item.attachments = view.meta.and_then(|meta| {
+            attachment_list(
+                ids,
+                mail.item,
+                meta.root(),
+                view.signing(),
+                None,
+                mail.received(),
+            )
+        });
     }
     if fields.has(ItemFieldSet::HEADERS) {
         item.internet_message_headers = Some(internet_headers(view.headers));
@@ -859,10 +909,7 @@ pub(crate) fn render<'x>(
         }
     }
     if fields.has(ItemFieldSet::LAST_MODIFIED) {
-        item.last_modified_time = change_time(mail.change_id).and_then(|value| match value {
-            PropValue::Time(time) => Some(DateTime::utc(UtcSeconds(time.as_second()))),
-            _ => None,
-        });
+        item.last_modified_time = mail.received();
     }
     if fields.has(ItemFieldSet::CONVERSATION_ID) {
         item.conversation_id = Some(ids.conversation_id(mail.thread_id));
@@ -881,7 +928,9 @@ pub(crate) fn render<'x>(
         });
     }
     if fields.has(ItemFieldSet::PREVIEW) {
-        item.preview = view.meta.map(|meta| Cow::Borrowed(meta.preview()));
+        item.preview = view
+            .meta
+            .map(|meta| Cow::Borrowed(meta.preview().trim_end()));
     }
     if let Some((meta, raw)) = view.source(mail) {
         let source = PartSource::Raw(raw);
@@ -1032,7 +1081,7 @@ pub(crate) fn render<'x>(
         }
     }
     match kind {
-        MailKind::Message => Item::Message(Box::new(MessageItem { item, message })),
+        MailKind::Message(_) => Item::Message(Box::new(MessageItem { item, message })),
         MailKind::MeetingRequest => Item::MeetingRequest(Box::new(MeetingRequestItem {
             item,
             message,
@@ -1058,7 +1107,7 @@ pub(crate) fn render<'x>(
 
 #[derive(Clone, Copy)]
 enum MailKind {
-    Message,
+    Message(Signing),
     MeetingRequest,
     MeetingResponse(Option<&'static str>),
     MeetingCancellation,
@@ -1067,7 +1116,7 @@ enum MailKind {
 impl MailKind {
     fn class(self) -> Option<&'static str> {
         match self {
-            MailKind::Message => Some(MESSAGE_CLASS),
+            MailKind::Message(signing) => Some(signing.class().unwrap_or(MESSAGE_CLASS)),
             MailKind::MeetingRequest => Some(MEETING_REQUEST_CLASS),
             MailKind::MeetingResponse(class) => class,
             MailKind::MeetingCancellation => Some(MEETING_CANCELLATION_CLASS),
@@ -1220,12 +1269,75 @@ pub(super) fn internet_headers(headers: &[u8]) -> InternetHeaders<'_> {
             value.push(' ');
             value.push_str(&String::from_utf8_lossy(next.trim_ascii()));
         }
+        let name = name.trim_ascii();
         list.push(InternetHeader {
-            name: String::from_utf8_lossy(name.trim_ascii()),
-            value: Cow::Owned(value),
+            value: Cow::Owned(decoded_header(name, value)),
+            name: String::from_utf8_lossy(name),
         });
     }
     InternetHeaders(list)
+}
+
+fn decoded_header(name: &[u8], value: String) -> String {
+    let Some(form) = hashify::map_ignore_case!(name, HeaderForm,
+        "From" => HeaderForm::Addresses,
+        "To" => HeaderForm::Addresses,
+        "Cc" => HeaderForm::Addresses,
+        "Bcc" => HeaderForm::Addresses,
+        "Reply-To" => HeaderForm::Addresses,
+        "Sender" => HeaderForm::Addresses,
+        "Resent-From" => HeaderForm::Addresses,
+        "Resent-To" => HeaderForm::Addresses,
+        "Resent-Cc" => HeaderForm::Addresses,
+        "Resent-Bcc" => HeaderForm::Addresses,
+        "Resent-Sender" => HeaderForm::Addresses,
+        "Disposition-Notification-To" => HeaderForm::Addresses,
+        "Return-Receipt-To" => HeaderForm::Addresses,
+        "Subject" => HeaderForm::Text,
+        "Comments" => HeaderForm::Text,
+        "Keywords" => HeaderForm::Text,
+        "Content-Description" => HeaderForm::Text,
+        "Thread-Topic" => HeaderForm::Text,
+        "Organization" => HeaderForm::Text,
+        "Original-Subject" => HeaderForm::Text,
+    ) else {
+        return value;
+    };
+    if memmem::find(value.as_bytes(), b"=?").is_none() {
+        return value;
+    }
+    let decoded = {
+        let parsed = form.parse(value.as_bytes());
+        let parsed = parsed.value();
+        match form {
+            HeaderForm::Addresses => parsed.as_address().and_then(formatted_addresses),
+            _ => parsed.as_text().map(str::to_owned),
+        }
+    };
+    decoded.unwrap_or(value)
+}
+
+fn formatted_addresses(addresses: AddressList<'_>) -> Option<String> {
+    let mut out = String::new();
+    for mailbox in addresses.mailboxes() {
+        let Some(address) = mailbox.address() else {
+            continue;
+        };
+        if !out.is_empty() {
+            out.push_str(", ");
+        }
+        match mailbox.name().filter(|name| !name.is_empty()) {
+            Some(name) => {
+                out.push('"');
+                out.extend(name.chars().filter(|ch| *ch != '"' && *ch != '\\'));
+                let _ = write!(out, "\" <{address}>");
+            }
+            None => {
+                let _ = write!(out, "<{address}>");
+            }
+        }
+    }
+    (!out.is_empty()).then_some(out)
 }
 
 fn same_text_type(stored: PropType, requested: PropType) -> bool {

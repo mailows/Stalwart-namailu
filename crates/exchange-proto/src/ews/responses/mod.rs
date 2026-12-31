@@ -1,7 +1,7 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
- * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
+ * SPDX-License-Identifier: AGPL-3.0-only
  */
 
 pub mod attachment;
@@ -45,7 +45,7 @@ pub struct Status<'x> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MessageXml<'x> {
     BackOff { millis: u64 },
-    Values(SmallVec<[(&'static str, Cow<'x, str>); 2]>),
+    Values(SmallVec<(&'static str, Cow<'x, str>), 2>),
     FieldUris(Vec<Path<'x>>),
 }
 

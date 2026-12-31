@@ -27,7 +27,7 @@
 //! of the same name supplied by the sender sits below it and is ignored.
 
 use super::{
-    FORK_FLAG_BULK_FOLDER, FORK_FLAG_BULK_PROVISIONED, INBOX_ID, Mailbox, manage::MailboxFnc,
+    FORK_FLAG_BULK_FOLDER, FORK_FLAG_BULK_PROVISIONED, INBOX_ID, Mailbox,
 };
 use crate::cache::MessageCacheFetch;
 use common::{
@@ -198,10 +198,18 @@ pub async fn bulk_mailbox_id(server: &Server, account_id: u32) -> trc::Result<Op
         return Ok(None);
     }
 
-    let lock = server.lock_mailbox_names(account_id).await?;
-    let result = provision(server, account_id, name, &account).await;
-    server.unlock_mailbox_names(lock).await;
-    result
+    // 1.4: upstream dropped the mailbox name lock for optimistic writes. The
+    // provisioning batch rewrites INBOX `with_current`, so of two parallel
+    // deliveries only one commits; the other fails the assertion and retries
+    // on a fresh cache, where it finds the marked folder.
+    let mut attempt = 0;
+    loop {
+        attempt += 1;
+        match provision(server, account_id, name, &account).await {
+            Err(err) if attempt < 3 && err.is_assertion_failure() => continue,
+            result => return result,
+        }
+    }
 }
 
 async fn provision(
@@ -210,7 +218,7 @@ async fn provision(
     name: &str,
     account: &AccountCache,
 ) -> trc::Result<Option<u32>> {
-    // Re-read under the lock: a parallel delivery may have created it.
+    // Re-read: a parallel delivery may have created it.
     let cache = server
         .get_current_messages(account_id)
         .await

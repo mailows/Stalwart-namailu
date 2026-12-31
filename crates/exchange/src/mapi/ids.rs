@@ -1,7 +1,7 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
- * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
+ * SPDX-License-Identifier: AGPL-3.0-only
  */
 
 use crate::{
@@ -12,13 +12,14 @@ use crate::{
         folder::{FaiClientKey, FaiKey},
     },
 };
-use common::cache::exchange::{EXCHANGE_GROUPS, ExchangeAccountCache, FolderKey};
+use common::cache::exchange::{EXCHANGE_GROUPS, ExchangeAccountCache, FolderKey, ItemKey};
 use exchange_proto::ids::{Eid, Globcnt, ReplGuid, ReplId, Xid};
 use types::collection::SyncCollection;
 
 const SPACE_SHIFT: u32 = 44;
 const SPACE_MASK: u64 = 0xF;
 const ID_MASK: u64 = 0xFFFF_FFFF;
+const UNSAVED_ATTACHMENT_SPACE: u64 = 13;
 const RESERVED_MASK: u64 = ((1 << SPACE_SHIFT) - 1) & !ID_MASK;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -113,6 +114,29 @@ impl MapiId {
         } else {
             None
         }
+    }
+
+    pub fn item_key(eid: Eid) -> Option<ItemKey> {
+        Self::from_counter(eid.counter.get())
+            .filter(|id| id.space == IdSpace::Email)
+            .map(|id| ItemKey {
+                replid: eid.replid.0,
+                item: id.id,
+            })
+    }
+
+    pub const fn unsaved_attachment_eid(number: u32) -> Eid {
+        Eid::new(
+            ReplId::LOCAL,
+            low_globcnt((UNSAVED_ATTACHMENT_SPACE << SPACE_SHIFT) | number as u64),
+        )
+    }
+
+    pub const fn item_eid(key: ItemKey) -> Eid {
+        Eid::new(
+            ReplId(key.replid),
+            MapiId::new(IdSpace::Email, key.item).to_eid().counter,
+        )
     }
 }
 

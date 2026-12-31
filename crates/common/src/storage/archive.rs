@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
  * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
  */
@@ -193,52 +193,6 @@ impl Server {
         )
         .await
         .map(|_| (archive, value))
-    }
-
-    pub async fn all_values<T, CB>(
-        &self,
-        account_id: u32,
-        collection: Collection,
-        class: ValueClass,
-        mut cb: CB,
-    ) -> trc::Result<()>
-    where
-        T: Deserialize,
-        CB: FnMut(u32, T) -> trc::Result<()> + Send + Sync,
-    {
-        let collection: u8 = collection.into();
-
-        self.core
-            .storage
-            .data
-            .iterate(
-                IterateParams::new(
-                    ValueKey {
-                        account_id,
-                        collection,
-                        document_id: 0,
-                        class: class.clone(),
-                    },
-                    ValueKey {
-                        account_id,
-                        collection,
-                        document_id: u32::MAX,
-                        class,
-                    },
-                ),
-                |key, value| {
-                    let document_id = key.deserialize_be_u32(key.len() - U32_LEN)?;
-                    cb(document_id, T::deserialize(value)?)?;
-
-                    Ok(true)
-                },
-            )
-            .await
-            .add_context(|err| {
-                err.caused_by(trc::location!())
-                    .account_id(account_id)
-                    .collection(collection)
-            })
     }
 
     pub async fn values_window<T, CB>(

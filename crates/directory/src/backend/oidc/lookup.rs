@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
  * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
  */
@@ -19,7 +19,7 @@ use reqwest::{
 };
 use serde_json::Value;
 use trc::AuthEvent;
-use utils::HttpLimitResponse;
+use utils::{DomainPart, HttpLimitResponse};
 
 const CLIENT_CLAIMS: [&str; 4] = ["azp", "client_id", "cid", "appid"];
 const ACCESS_TOKEN_CLAIMS: [&str; 5] = ["scope", "scp", "client_id", "cid", "appid"];
@@ -210,7 +210,9 @@ impl OpenIdDirectory {
             self.config.allow_id_token_claims,
         )?;
         self.check_audience(&claims, ctx)?;
-        let access = self.token_access(client_claim(&claims)?, token_scopes(&claims), ctx)?;
+        let client_id = client_claim(&claims)?;
+        let access = self.token_access(client_id, token_scopes(&claims), ctx)?;
+        let pages_client = pages_client(access, client_id);
         let expires_at = claims.get("exp").and_then(Value::as_u64);
 
         let username = self.resolve_username(&claims);
@@ -245,6 +247,7 @@ impl OpenIdDirectory {
         Ok(ExternalToken {
             account: self.build_account(username, &claims),
             access,
+            pages_client,
             expires_at,
         })
     }
@@ -275,6 +278,7 @@ impl OpenIdDirectory {
                 Ok(ExternalToken {
                     account: self.build_account(username, &claims),
                     access,
+                    pages_client: None,
                     expires_at: None,
                 })
             }
@@ -354,12 +358,15 @@ impl OpenIdDirectory {
         }
 
         self.check_audience(&claims, ctx)?;
-        let access = self.token_access(client_claim(&claims)?, token_scopes(&claims), ctx)?;
+        let client_id = client_claim(&claims)?;
+        let access = self.token_access(client_id, token_scopes(&claims), ctx)?;
+        let pages_client = pages_client(access, client_id);
         let username = self.resolve_username(&claims)?;
 
         Ok(ExternalToken {
             account: self.build_account(username, &claims),
             access,
+            pages_client,
             expires_at: claims.get("exp").and_then(Value::as_u64),
         })
     }
@@ -398,7 +405,9 @@ impl OpenIdDirectory {
         scopes: ExternalScopes,
         ctx: &TokenContext<'_>,
     ) -> Result<TokenAccess, OidcError> {
-        if client_id.is_some_and(|client_id| (ctx.is_first_party)(client_id)) {
+        if client_id.is_some_and(|client_id| (ctx.is_pages_client)(client_id)) {
+            Ok(TokenAccess::Identity)
+        } else if client_id.is_some_and(|client_id| (ctx.is_first_party)(client_id)) {
             Ok(TokenAccess::Unrestricted)
         } else if !scopes.is_empty() {
             Ok(TokenAccess::Scoped(scopes))
@@ -469,13 +478,16 @@ impl OpenIdDirectory {
                 .and_then(|groups_claim| claims.get(groups_claim))
                 .and_then(extract_string_list)
                 .map(|groups| {
-                    groups
+                    let mut groups = groups
                         .into_iter()
-                        .map(|group| match &self.config.username_domain {
-                            Some(domain) if !group.contains('@') => format!("{group}@{domain}"),
-                            _ => group,
+                        .map(|group| {
+                            self.claim_address(&group)
+                                .unwrap_or_else(|| group.to_lowercase())
                         })
-                        .collect()
+                        .collect::<Vec<_>>();
+                    groups.sort_unstable();
+                    groups.dedup();
+                    groups
                 }),
             description: self
                 .config
@@ -488,24 +500,31 @@ impl OpenIdDirectory {
         }
     }
 
+    fn claim_address(&self, name: &str) -> Option<String> {
+        if name.contains('@') {
+            Some(name.to_lowercase_address(true))
+        } else {
+            self.config
+                .username_domain
+                .as_ref()
+                .map(|domain| format!("{name}@{domain}").to_lowercase_address(true))
+        }
+    }
+
     fn resolve_username(&self, claims: &Value) -> Result<String, OidcError> {
-        if let Some(val) = claims
+        if let Some(address) = claims
             .get(&self.config.claim_username)
             .and_then(|v| v.as_str())
+            .and_then(|val| self.claim_address(val))
         {
-            if val.contains('@') {
-                return Ok(val.to_string());
-            }
-            if let Some(domain) = &self.config.username_domain {
-                return Ok(format!("{val}@{domain}"));
-            }
+            return Ok(address);
         }
 
         if self.config.claim_username != "email"
             && let Some(val) = claims.get("email").and_then(|v| v.as_str())
             && val.contains('@')
         {
-            return Ok(val.to_string());
+            return Ok(val.to_lowercase_address(true));
         }
 
         Err(OidcError::AuthorizationFailed(
@@ -578,6 +597,12 @@ fn has_non_access_marker(claims: &Value) -> bool {
     NON_ACCESS_MARKERS
         .iter()
         .any(|(name, value)| claim_equals(claims, name, value))
+}
+
+fn pages_client(access: TokenAccess, client_id: Option<&str>) -> Option<Box<str>> {
+    client_id
+        .filter(|_| access == TokenAccess::Identity)
+        .map(Box::from)
 }
 
 fn client_claim(claims: &Value) -> Result<Option<&str>, OidcError> {
@@ -709,7 +734,7 @@ mod namailu_tests {
             claim_groups: None,
             username_domain: None,
             allow_invalid_certs: false,
-            outbound_policy: OutboundPolicy::Trusted,
+            outbound: utils::outbound::OutboundAccess::Policy(OutboundPolicy::Trusted),
             accepted_audiences: Box::new([]),
             opaque_validation: OpaqueValidation::Reject,
             unscoped_tokens: OidcUnscopedTokenPolicy::Reject,

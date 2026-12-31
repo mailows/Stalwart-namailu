@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
  * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
  */
@@ -17,10 +17,11 @@ use std::{
 };
 use utils::{
     HttpLimitResponse,
-    outbound::{OutboundClient, OutboundPolicy},
+    outbound::{OutboundAccess, OutboundClient},
 };
 
 pub mod config;
+pub mod exchange;
 pub mod jwks;
 pub mod lookup;
 
@@ -60,7 +61,7 @@ pub struct OidcConfig {
     pub claim_groups: Option<String>,
     pub username_domain: Option<String>,
     pub allow_invalid_certs: bool,
-    pub outbound_policy: OutboundPolicy,
+    pub outbound: OutboundAccess,
     pub accepted_audiences: Box<[Box<str>]>,
     pub opaque_validation: OpaqueValidation,
     pub unscoped_tokens: OidcUnscopedTokenPolicy,
@@ -86,6 +87,7 @@ pub struct OidcDiscovery {
     pub metadata_url: String,
     pub conformance: Conformance,
     pub web_document: Arc<[u8]>,
+    pub required_scope: Box<str>,
 }
 
 impl OidcDiscovery {
@@ -271,11 +273,13 @@ impl ExternalScopes {
 pub struct TokenContext<'x> {
     pub is_resource: &'x (dyn Fn(&str) -> bool + Sync),
     pub is_first_party: &'x (dyn Fn(&str) -> bool + Sync),
+    pub is_pages_client: &'x (dyn Fn(&str) -> bool + Sync),
 }
 
 pub struct ExternalToken {
     pub account: Account,
     pub access: TokenAccess,
+    pub pages_client: Option<Box<str>>,
     pub expires_at: Option<u64>,
 }
 
@@ -283,6 +287,7 @@ pub struct ExternalToken {
 pub enum TokenAccess {
     Unrestricted,
     Scoped(ExternalScopes),
+    Identity,
 }
 
 pub(crate) struct CachedKey {

@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
  * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
  */
@@ -14,7 +14,7 @@ impl Serialize for Call<ResponseMethod<'_>> {
         S: serde::Serializer,
     {
         let mut seq = serializer.serialize_seq(3.into())?;
-        seq.serialize_element(self.name.as_str().as_ref())?;
+        seq.serialize_element(&self.name)?;
         seq.serialize_element(&self.method)?;
         seq.serialize_element(&self.id)?;
         seq.end()

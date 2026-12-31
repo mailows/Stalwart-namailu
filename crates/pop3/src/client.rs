@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
  * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
  */
@@ -166,6 +166,9 @@ impl<T: SessionStream> Session<T> {
                             .handle_sasl(mechanism, params)
                             .await
                             .map(|_| SessionResult::Continue),
+                        Command::AuthDiscovery => Err(trc::Pop3Event::Error
+                            .into_err()
+                            .details("Missing authentication mechanism.")),
                         Command::Apop { .. } => Err(trc::Pop3Event::Error
                             .into_err()
                             .details("APOP not supported.")),
@@ -196,6 +199,7 @@ impl<T: SessionStream> Session<T> {
         match &command {
             Command::Capa | Command::Quit | Command::Noop => Ok(command),
             Command::Auth { .. }
+            | Command::AuthDiscovery
             | Command::User { .. }
             | Command::Pass { .. }
             | Command::Apop { .. } => {

@@ -1,32 +1,42 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
- * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
+ * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-use super::{EmailIds, ItemError, write::destination};
+use super::{
+    EmailIds, ItemError,
+    edit::write_object,
+    respond::{ORIGINAL_LINK_KEY, OriginalLink},
+    write::destination,
+};
 use crate::{
     ews::{
         context::{EwsCaller, EwsContext},
         reply::{RESPONSE_CAPACITY, ews_response},
     },
+    mapi::emsmdb::message::object_row::encode_key,
+    store::object::{ExchangeObject, ExchangeObjectStore, StoredPlacement},
     submit::{
-        AfterSend, DeliveryReport, ExchangeSubmit, Outgoing, Recipients, Submission, SubmitError,
-        SubmitOptions,
+        AfterSend, DeliveryReport, ExchangeSubmit, Outgoing, Submission, SubmitError, SubmitOptions,
     },
 };
 use common::Server;
 use email::cache::{MessageCacheFetch, email::MessageCacheAccess, mailbox::MailboxCacheAccess};
-use exchange_proto::ews::{
-    MessageResult, Operation, Status,
-    requests::item::SendItem,
-    responses::folder::EmptyMessage,
-    schema::{DistinguishedFolderName, ResponseCode},
-    types::ids::{BaseItemId, DistinguishedFolderId, TargetFolderId},
+use exchange_proto::{
+    ews::{
+        MessageResult, Operation, Status,
+        requests::item::SendItem,
+        responses::folder::EmptyMessage,
+        schema::{DistinguishedFolderName, ResponseCode},
+        types::ids::{BaseItemId, DistinguishedFolderId, TargetFolderId},
+    },
+    mapi::prop::{OwnedPropValue, PropKeyRef, tags},
 };
 use http_proto::HttpResponse;
 use store::roaring::RoaringBitmap;
-use types::special_use::SpecialUse;
+use trc::AddContext;
+use types::{collection::Collection, special_use::SpecialUse};
 
 const NO_FOLDER: &str = "The account has no folder for this operation.";
 const FORBIDDEN: &str = "The account is not allowed to send mail.";
@@ -48,7 +58,6 @@ pub(crate) async fn send_item(
     caller: EwsCaller<'_>,
     request: &SendItem<'_>,
 ) -> trc::Result<HttpResponse> {
-    let account_id = ctx.account.account_id;
     if !ctx.access.sends_as_owner() {
         let mut out = Vec::with_capacity(RESPONSE_CAPACITY);
         let mut messages = ctx.envelope(&mut out).shape_a(Operation::SendItem);
@@ -61,19 +70,18 @@ pub(crate) async fn send_item(
         messages.finish();
         return Ok(ews_response(out));
     }
-    let saved = match (request.save_item_to_folder, &request.saved_item_folder_id) {
-        (false, _) => Ok(None),
-        (true, Some(id)) => sent_destination(server, ctx, id).await?.map(Some),
-        (true, None) => default_folder(server, account_id, SpecialUse::Sent)
+    let saved = if request.save_item_to_folder {
+        copy_destination(server, ctx, request.saved_item_folder_id.as_ref())
             .await?
-            .map(Some),
+            .map(Some)
+    } else {
+        Ok(None)
     };
-    let ids = EmailIds::load(server, ctx).await?;
     let mut sent = RoaringBitmap::new();
     let mut statuses = Vec::with_capacity(request.item_ids.len());
     for id in &request.item_ids {
         statuses.push(match &saved {
-            Ok(saved) => match send_one(server, ctx, caller, &ids, id, *saved, &mut sent).await? {
+            Ok(saved) => match send_one(server, ctx, caller, id, *saved, &mut sent).await? {
                 Ok(()) => Status::SUCCESS,
                 Err(status) => status,
             },
@@ -90,16 +98,26 @@ pub(crate) async fn send_item(
     Ok(ews_response(out))
 }
 
-async fn send_one(
+pub(super) async fn copy_destination(
+    server: &Server,
+    ctx: &EwsContext,
+    folder: Option<&TargetFolderId<'_>>,
+) -> trc::Result<Result<u32, Status<'static>>> {
+    match folder {
+        Some(id) => sent_destination(server, ctx, id).await,
+        None => default_folder(server, ctx.account.account_id, SpecialUse::Sent).await,
+    }
+}
+
+pub(super) async fn send_one(
     server: &Server,
     ctx: &EwsContext,
     caller: EwsCaller<'_>,
-    ids: &EmailIds,
     id: &BaseItemId<'_>,
     saved: Option<u32>,
     sent: &mut RoaringBitmap,
 ) -> trc::Result<Result<(), Status<'static>>> {
-    let cache = server.get_cached_messages(ctx.account.account_id).await?;
+    let (ids, cache) = EmailIds::load_with_messages(server, ctx).await?;
     let item = match ids.resolve(ctx, &cache, id) {
         Ok(item) => item,
         Err(err) => return Ok(Err(err.status())),
@@ -121,6 +139,7 @@ async fn send_one(
             from: item.mailbox_id,
         },
     };
+    let stored = StoredSend::load(server, &ids, item.document_id).await?;
     let submitted = server
         .submit(Submission {
             access_token: caller.access_token,
@@ -132,8 +151,8 @@ async fn send_one(
                 data,
                 after,
             },
-            recipients: Recipients::Headers,
             options: SubmitOptions {
+                hold_until: stored.hold_until,
                 delivery_report: DeliveryReport::FromMessage,
                 ..Default::default()
             },
@@ -144,10 +163,53 @@ async fn send_one(
             if let Some(Err(err)) = submitted.after_send {
                 trc::error!(err.caused_by(trc::location!()));
             }
+            if let Some(original) = stored.original {
+                original.mark(server, ctx, caller).await;
+                if let Some(mailbox_id) = saved
+                    && !matches!(submitted.sent_copy, Some(Ok(_)))
+                {
+                    drop_link(
+                        server,
+                        ctx,
+                        caller,
+                        StoredPlacement {
+                            container: mailbox_id,
+                            item: item.document_id,
+                        },
+                    )
+                    .await;
+                }
+            }
             Ok(())
         }
         Err(err) => Err(submit_status(err, SubmitSource::Stored)),
     })
+}
+
+async fn drop_link(
+    server: &Server,
+    ctx: &EwsContext,
+    caller: EwsCaller<'_>,
+    copy: StoredPlacement,
+) {
+    let account_id = ctx.account.account_id;
+    let err = match write_object(server, caller, account_id, copy, None, |object| {
+        object.remove_property(ORIGINAL_LINK_KEY).is_some()
+    })
+    .await
+    {
+        Ok(Ok(_)) => return,
+        Ok(Err(err)) => trc::ResourceEvent::Error
+            .into_err()
+            .ctx(trc::Key::Reason, format!("{err:?}")),
+        Err(err) => err,
+    };
+    trc::error!(
+        err.account_id(account_id)
+            .document_id(copy.item)
+            .details("Sent message was not updated")
+            .caused_by(trc::location!())
+    );
 }
 
 pub(super) async fn default_folder(
@@ -217,5 +279,50 @@ pub(super) fn submit_status(err: SubmitError, source: SubmitSource) -> Status<'s
         SubmitError::AlreadySent | SubmitError::InProgress => {
             Status::error(ResponseCode::ErrorInvalidOperation, NOT_SENDABLE)
         }
+    }
+}
+
+#[derive(Default)]
+struct StoredSend {
+    hold_until: Option<u64>,
+    original: Option<OriginalLink>,
+}
+
+impl StoredSend {
+    async fn load(server: &Server, ids: &EmailIds, document_id: u32) -> trc::Result<Self> {
+        if !ids.exchange().has_object(Collection::Email, document_id) {
+            return Ok(StoredSend::default());
+        }
+        let Some(archive) = server
+            .exchange_object(ids.account_id(), Collection::Email, document_id)
+            .await
+            .caused_by(trc::location!())?
+        else {
+            return Ok(StoredSend::default());
+        };
+        let object = archive
+            .unarchive::<ExchangeObject>()
+            .caused_by(trc::location!())?;
+        Ok(StoredSend {
+            hold_until: object.property(&deferred_send_key()).and_then(hold_time),
+            original: object
+                .property(ORIGINAL_LINK_KEY)
+                .and_then(OriginalLink::decode),
+        })
+    }
+}
+
+pub(super) fn deferred_send_time(carried: &ExchangeObject) -> Option<u64> {
+    carried.property(&deferred_send_key()).and_then(hold_time)
+}
+
+fn deferred_send_key() -> Vec<u8> {
+    encode_key(PropKeyRef::Tag(tags::DEFERRED_SEND_TIME.id()))
+}
+
+fn hold_time(value: &[u8]) -> Option<u64> {
+    match OwnedPropValue::read_canonical(value)? {
+        (OwnedPropValue::Time(time), []) => u64::try_from(time.to_utc().0.0).ok(),
+        _ => None,
     }
 }

@@ -1,7 +1,7 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
- * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
+ * SPDX-License-Identifier: AGPL-3.0-only
  */
 
 use calcard::{
@@ -20,7 +20,7 @@ use super::super::NORMAL_SENSITIVITY;
 use super::{
     super::{
         EasEvent, Render, attendee as rendered_attendee, attendee_type, component_calendar,
-        meeting_status, render_event, same_properties,
+        declined_by, hides_declined, meeting_status, render_event, same_properties,
         todo::{Edit, class, non_empty},
         utc,
     },
@@ -33,19 +33,26 @@ use crate::{
     convert::{
         ConvertError,
         ical::{
-            MeetingRole, RecurrenceId, event_meeting_role,
+            MeetingRole, RecurrenceId,
+            answers::has_other_organizer,
+            carrier::{Carrier, RenderedPattern},
+            event_meeting_role,
             patch::{
-                TimeTarget, clear_exceptions, clear_recurrence, exclude_instance,
-                remove_components, same_rule, set_busy_status, set_disallow_counter, set_text,
-                set_value, start_exception, target,
+                TimeTarget, clear_exceptions, clear_recurrence, derive_descriptions,
+                exclude_instance, remove_components, same_rule, set_busy_status,
+                set_disallow_counter, set_html_description, set_text, set_value, start_exception,
+                target,
             },
             series::{Series, Span, TimeForm, time_form},
-            to_message::{address as entry_address, first_text, reminder as component_reminder},
+            to_message::{
+                address as entry_address, first_text, html_description,
+                reminder as component_reminder,
+            },
         },
     },
     eas::{
         commands::{
-            appdata::{Attendee, Calendar, CalendarException, List, calendar::Categories},
+            appdata::{Attendee, Calendar, CalendarException, Compact, List, calendar::Categories},
             sync::Ghosting,
         },
         tokens::{ProtocolVersion, tag::calendar as cal},
@@ -58,6 +65,7 @@ const DEFAULT_BUSY_STATUS: u8 = 2;
 pub struct EventChange<'x> {
     pub calendar: &'x Calendar<'x>,
     pub description: Option<&'x str>,
+    pub description_html: Option<&'x str>,
     pub owner: &'x [String],
     pub version: ProtocolVersion,
     pub ghosting: Ghosting<'x>,
@@ -69,6 +77,7 @@ struct Plan<'x> {
     summary: Option<Edit<String>>,
     location: Option<Edit<String>>,
     description: Option<Edit<String>>,
+    description_html: Option<&'x str>,
     class: Option<Edit<ICalendarValue>>,
     busy_status: Option<u8>,
     disallow_counter: Option<bool>,
@@ -176,7 +185,13 @@ pub fn occurrence_change_from_eas(
         let span = series.span(component).ok_or(ConvertError::Unsupported)?;
         let current = component_calendar(&series, index, component, &span, change.version);
         let description = first_text(component, &ICalendarProperty::Description);
-        Plan::fields(ical, change, &current, description)?
+        Plan::fields(
+            ical,
+            change,
+            &current,
+            description,
+            html_description(component),
+        )?
     };
     if plan.is_empty() {
         return Ok(false);
@@ -207,6 +222,7 @@ impl<'x> Plan<'x> {
         let EasEvent {
             calendar: current,
             description,
+            description_html,
             ..
         } = render_event(ical, change.owner, change.version, Render::Fields)
             .ok_or(ConvertError::Unsupported)?;
@@ -219,7 +235,7 @@ impl<'x> Plan<'x> {
         if change.version >= ProtocolVersion::V160 && (cancel || !exceptions.is_empty()) {
             return Err(ConvertError::Unsupported);
         }
-        let mut plan = Plan::fields(ical, change, &current, description)?;
+        let mut plan = Plan::fields(ical, change, &current, description, description_html)?;
         plan.cancel = cancel && !is_canceled(ical)?;
         plan.recurrence = recurrence_edit(ical, change, &current, &mut plan.times)?;
         plan.attendees = attendee_edit(ical, change, Target::Main)?;
@@ -241,6 +257,7 @@ impl<'x> Plan<'x> {
         change: &EventChange<'x>,
         current: &Calendar<'_>,
         description: Option<&str>,
+        description_html: Option<&str>,
     ) -> Result<Self, ConvertError> {
         let given = change.calendar;
         let ghosting = change.ghosting();
@@ -260,6 +277,9 @@ impl<'x> Plan<'x> {
             description: change
                 .description
                 .and_then(|text| text_edit(Some(text), description, true)),
+            description_html: change
+                .description_html
+                .filter(|html| Some(*html) != description_html),
             ..Default::default()
         };
 
@@ -314,6 +334,7 @@ impl<'x> Plan<'x> {
         self.summary.is_some()
             || self.location.is_some()
             || self.description.is_some()
+            || self.description_html.is_some()
             || self.class.is_some()
             || self.busy_status.is_some()
             || self.disallow_counter.is_some()
@@ -350,6 +371,7 @@ impl<'x> Plan<'x> {
             follow_master(
                 ical,
                 self.description.as_ref(),
+                self.description_html,
                 self.reminder,
                 self.categories.as_deref(),
             )?;
@@ -368,14 +390,14 @@ impl<'x> Plan<'x> {
         for (name, edit) in [
             (ICalendarProperty::Summary, self.summary),
             (ICalendarProperty::Location, self.location),
-            (ICalendarProperty::Description, self.description),
         ] {
             match edit {
                 Some(Edit::Set(text)) => set_text(component, name, &text),
-                Some(Edit::Remove) => remove_all(component, &name),
+                Some(Edit::Remove) => set_text(component, name, ""),
                 None => {}
             }
         }
+        set_description(component, self.description.as_ref(), self.description_html);
         match self.class {
             Some(Edit::Set(value)) => set_value(component, ICalendarProperty::Class, value),
             Some(Edit::Remove) => remove_all(component, &ICalendarProperty::Class),
@@ -423,6 +445,9 @@ impl<'x> Plan<'x> {
         changed |= apply_exceptions(ical, change, self.exceptions, &self.inherit)?;
         if changed {
             let index = target.index(ical)?;
+            let invited = Series::new(ical)
+                .and_then(|series| series.component(series.main))
+                .is_some_and(|main| has_other_organizer(main, change.owner));
             let component = ical
                 .components
                 .get_mut(index)
@@ -431,7 +456,10 @@ impl<'x> Plan<'x> {
                 change.now.as_second(),
             ));
             set_value(component, ICalendarProperty::LastModified, stamp.clone());
-            set_value(component, ICalendarProperty::Dtstamp, stamp);
+            if !invited {
+                set_value(component, ICalendarProperty::Dtstamp, stamp);
+            }
+            derive_descriptions(ical);
         }
         Ok(changed)
     }
@@ -463,9 +491,24 @@ fn recurring_instance(
         .filter(|master| master.is_recurrent())
         .and_then(|master| series.span(master))
         .ok_or(ConvertError::Unsupported)?;
-    let candidates = Candidates::of(zone, &span, instant(instance)?)?;
+    let original = instant(instance)?;
+    if let Some(RenderedPattern::Carrier(carrier)) = series.rendered_pattern() {
+        return carrier
+            .instance_on(&series, original)
+            .ok_or(ConvertError::Unsupported);
+    }
+    let candidates = Candidates::of(zone, &span, original)?;
     let occurrences = Occurrences::new(&series, candidates.iter().collect());
     Ok(candidates.pick(&occurrences))
+}
+
+fn same_carrier(carrier: &Carrier, rule: &ICalendarRecurrenceRule) -> bool {
+    let mut given = rule.clone();
+    given.wkst = None;
+    if given.interval == Some(1) {
+        given.interval = None;
+    }
+    given == carrier.rule()
 }
 
 fn is_canceled(ical: &ICalendar) -> Result<bool, ConvertError> {
@@ -517,7 +560,13 @@ fn recurrence_edit(
             let all_day = all_day(given, current);
             let zone = change_zone(ical, given, all_day, change.version)?;
             let rule = recurrence_rule(recurrence, start.0, &zone, form)?;
-            if same_rule(&series, master, &rule, start_entry) {
+            let same = same_rule(&series, master, &rule, start_entry)
+                || (times.is_none()
+                    && matches!(
+                        series.rendered_pattern(),
+                        Some(RenderedPattern::Carrier(carrier)) if same_carrier(&carrier, &rule)
+                    ));
+            if same {
                 return Ok(None);
             }
             check_occurrences(recurrence)?;
@@ -731,13 +780,14 @@ impl Revision {
         }
         if self.kind.is_some() {
             entry.params.retain(|param| {
-                !matches!(
-                    param.value,
-                    ICalendarParameterValue::Role(_)
-                        | ICalendarParameterValue::Cutype(
-                            ICalendarUserTypes::Resource | ICalendarUserTypes::Room
-                        )
-                )
+                param.is_owner_role()
+                    || !matches!(
+                        param.value,
+                        ICalendarParameterValue::Role(_)
+                            | ICalendarParameterValue::Cutype(
+                                ICalendarUserTypes::Resource | ICalendarUserTypes::Room
+                            )
+                    )
             });
             entry.params.push(attendee_type_parameter(self.kind));
         }
@@ -752,7 +802,7 @@ fn set_attendees(
     let (main, overrides) = {
         let series = Series::new(ical).ok_or(ConvertError::Unsupported)?;
         let main = target.index_in(&series)?;
-        let overrides: SmallVec<[usize; 4]> = series
+        let overrides: SmallVec<usize, 4> = series
             .overrides()
             .map(|(index, _, _)| index)
             .filter(|index| matches!(target, Target::Main) && *index != main)
@@ -803,7 +853,7 @@ fn set_attendees(
                 }
             }
         }
-        let missing: SmallVec<[ICalendarEntry; 4]> = edit
+        let missing: SmallVec<ICalendarEntry, 4> = edit
             .added
             .iter()
             .filter(|added| {
@@ -914,10 +964,29 @@ fn apply_exceptions(
             .and_then(|component| series.span(component))
             .ok_or(ConvertError::Unsupported)?;
         let zone = change_zone(ical, change.calendar, span.all_day, change.version)?;
+        let carrier = match series.rendered_pattern() {
+            Some(RenderedPattern::Carrier(carrier)) => Some(carrier),
+            _ => None,
+        };
         let mut resolved = Vec::with_capacity(exceptions.len());
         for exception in latest_exceptions(exceptions)? {
             let original = exception_start(exception)?;
-            resolved.push((exception, original, Candidates::of(&zone, &span, original)?));
+            let Some(carrier) = &carrier else {
+                resolved.push((exception, original, Candidates::of(&zone, &span, original)?));
+                continue;
+            };
+            match carrier.instance_on(&series, original) {
+                Some(id) => resolved.push((
+                    exception,
+                    id.0,
+                    Candidates {
+                        direct: id,
+                        mapped: None,
+                    },
+                )),
+                None if exception.deleted == Some(DELETED) => {}
+                None => return Err(ConvertError::Unsupported),
+            }
         }
         let occurrences = Occurrences::new(
             &series,
@@ -926,6 +995,12 @@ fn apply_exceptions(
                 .flat_map(|(_, _, candidates)| candidates.iter())
                 .collect(),
         );
+        let hides = resolved
+            .iter()
+            .any(|(exception, _, _)| exception.deleted == Some(DELETED))
+            && series
+                .component(series.main)
+                .is_some_and(|main| hides_declined(main, change.owner));
         let mut edits = Vec::with_capacity(resolved.len());
         for (exception, original, candidates) in resolved.into_iter().rev() {
             let id = candidates.pick(&occurrences);
@@ -933,9 +1008,21 @@ fn apply_exceptions(
                 continue;
             }
             let edit = if exception.deleted == Some(DELETED) {
+                if hides
+                    && series
+                        .find_override(id)
+                        .and_then(|index| series.component(index))
+                        .is_some_and(|component| declined_by(component, change.owner))
+                {
+                    continue;
+                }
                 ExceptionEdit::Exclude
             } else if occurrences.is_override(id) {
                 ExceptionEdit::Update(exception)
+            } else if carrier.is_some()
+                && echoes_instance(ical, change, exception, inherit, &series, original)?
+            {
+                continue;
             } else {
                 ExceptionEdit::Create(original, exception)
             };
@@ -978,7 +1065,7 @@ fn apply_exceptions(
             _ => {}
         }
     }
-    let excluded: SmallVec<[RecurrenceId; 4]> = edits
+    let excluded: SmallVec<RecurrenceId, 4> = edits
         .iter()
         .filter(|(_, edit)| matches!(edit, ExceptionEdit::Exclude))
         .map(|(id, _)| *id)
@@ -1006,45 +1093,18 @@ fn update_override(
         let component = series.component(index).ok_or(ConvertError::Unsupported)?;
         let span = series.span(component).ok_or(ConvertError::Unsupported)?;
         let current = component_calendar(&series, index, component, &span, change.version);
-        let location = match (&exception.location, &exception.location_details) {
-            (None, None) => inherit.location(current.location.as_deref()),
-            (location, _) => location.clone(),
-        };
-        calendar = Calendar {
-            timezone: change.calendar.timezone.clone(),
-            subject: exception
-                .subject
-                .clone()
-                .or_else(|| inherit.subject(current.subject.as_deref())),
-            start_time: exception.start_time,
-            end_time: exception.end_time,
-            location,
-            location_details: exception.location_details.clone(),
-            categories: exception
-                .categories
-                .clone()
-                .or_else(|| inherit.categories(current.categories.as_ref())),
-            sensitivity: exception
-                .sensitivity
-                .or_else(|| inherit.sensitivity(current.sensitivity)),
-            busy_status: exception.busy_status,
-            all_day_event: exception.all_day_event,
-            reminder: exception.reminder,
-            attendees: exception_attendees(exception).cloned(),
-            organizer_email: change.calendar.organizer_email.clone(),
-            organizer_name: change.calendar.organizer_name.clone(),
-            ..Default::default()
-        };
+        calendar = exception_calendar(change, exception, inherit, &current);
         occurrence = EventChange {
             calendar: &calendar,
             description: description.as_deref(),
+            description_html: None,
             owner: change.owner,
             version: change.version,
             ghosting: Ghosting::Except(&[]),
             now: change.now,
         };
         let stored = first_text(component, &ICalendarProperty::Description);
-        let mut plan = Plan::fields(ical, &occurrence, &current, stored)?;
+        let mut plan = Plan::fields(ical, &occurrence, &current, stored, None)?;
         plan.attendees = attendee_edit(ical, &occurrence, Target::Occurrence(id))?;
         plan
     };
@@ -1054,16 +1114,95 @@ fn update_override(
     plan.apply(ical, Target::Occurrence(id), &occurrence)
 }
 
+fn exception_calendar<'a>(
+    change: &EventChange<'a>,
+    exception: &CalendarException<'a>,
+    inherit: &'a Inherit,
+    current: &Calendar<'_>,
+) -> Calendar<'a> {
+    let location = match (&exception.location, &exception.location_details) {
+        (None, None) => inherit.location(current.location.as_deref()),
+        (location, _) => location.clone(),
+    };
+    Calendar {
+        timezone: change.calendar.timezone.clone(),
+        subject: exception
+            .subject
+            .clone()
+            .or_else(|| inherit.subject(current.subject.as_deref())),
+        start_time: exception.start_time,
+        end_time: exception.end_time,
+        location,
+        location_details: exception.location_details.clone(),
+        categories: exception
+            .categories
+            .clone()
+            .or_else(|| inherit.categories(current.categories.as_ref())),
+        sensitivity: exception
+            .sensitivity
+            .or_else(|| inherit.sensitivity(current.sensitivity)),
+        busy_status: exception.busy_status,
+        all_day_event: exception.all_day_event,
+        reminder: exception.reminder,
+        attendees: exception_attendees(exception).cloned(),
+        organizer_email: change.calendar.organizer_email.clone(),
+        organizer_name: change.calendar.organizer_name.clone(),
+        ..Default::default()
+    }
+}
+
+fn echoes_instance(
+    ical: &ICalendar,
+    change: &EventChange<'_>,
+    exception: &CalendarException<'_>,
+    inherit: &Inherit,
+    series: &Series<'_>,
+    instance: Timestamp,
+) -> Result<bool, ConvertError> {
+    if exception_attendees(exception).is_some() {
+        return Ok(false);
+    }
+    let main = series
+        .component(series.main)
+        .ok_or(ConvertError::Unsupported)?;
+    let span = series.span(main).ok_or(ConvertError::Unsupported)?;
+    let mut current = component_calendar(series, series.main, main, &span, change.version);
+    let end = instance
+        .checked_add(span.duration())
+        .map_err(|_| ConvertError::Unsupported)?;
+    current.start_time = Some(Compact(utc(instance)));
+    current.end_time = Some(Compact(utc(end)));
+    let mut calendar = exception_calendar(change, exception, inherit, &current);
+    calendar.reminder = calendar.reminder.or(current.reminder);
+    let description = exception.body.as_ref().and_then(|body| body.description());
+    let occurrence = EventChange {
+        calendar: &calendar,
+        description: description.as_deref(),
+        description_html: None,
+        owner: change.owner,
+        version: change.version,
+        ghosting: Ghosting::Except(&[]),
+        now: change.now,
+    };
+    let stored = first_text(main, &ICalendarProperty::Description);
+    Ok(Plan::fields(ical, &occurrence, &current, stored, None)?.is_empty())
+}
+
 fn follow_master(
     ical: &mut ICalendar,
     description: Option<&Edit<String>>,
+    description_html: Option<&str>,
     alarm: Option<Option<u32>>,
     categories: Option<&[String]>,
 ) -> Result<(), ConvertError> {
-    if description.is_none() && alarm.is_none() && categories.is_none() {
+    if description.is_none()
+        && description_html.is_none()
+        && alarm.is_none()
+        && categories.is_none()
+    {
         return Ok(());
     }
-    let followers: SmallVec<[(RecurrenceId, bool, bool, bool); 4]> = {
+    let followers: SmallVec<(RecurrenceId, bool, bool, bool), 4> = {
         let series = Series::new(ical).ok_or(ConvertError::Unsupported)?;
         let main = series
             .component(series.main)
@@ -1075,7 +1214,7 @@ fn follow_master(
         series
             .overrides()
             .filter_map(|(index, component, id)| {
-                let body = description.is_some()
+                let body = (description.is_some() || description_html.is_some())
                     && first_text(component, &ICalendarProperty::Description) == text;
                 let reminder = alarm.is_some()
                     && series
@@ -1099,11 +1238,8 @@ fn follow_master(
             .components
             .get_mut(index)
             .ok_or(ConvertError::Unsupported)?;
-        if let Some(edit) = description.filter(|_| body) {
-            match edit {
-                Edit::Set(text) => set_text(component, ICalendarProperty::Description, text),
-                Edit::Remove => remove_all(component, &ICalendarProperty::Description),
-            }
+        if body {
+            set_description(component, description, description_html);
         }
         if let Some(categories) = categories.filter(|_| tags) {
             set_categories(component, categories.iter().cloned());
@@ -1122,11 +1258,11 @@ fn exclude_instances(ical: &mut ICalendar, ids: &[RecurrenceId]) -> Result<(), C
             .ok_or(ConvertError::Unsupported)?;
         let all_day = time_form(start) == Some(TimeForm::Date);
         let form = TimeTarget::of_start(&series, start);
-        let entries: SmallVec<[ICalendarEntry; 4]> = ids
+        let entries: SmallVec<ICalendarEntry, 4> = ids
             .iter()
             .map(|id| form.entry(ICalendarProperty::Exdate, id.0, all_day))
             .collect();
-        let overridden: SmallVec<[usize; 4]> = series
+        let overridden: SmallVec<usize, 4> = series
             .overrides()
             .filter(|(_, _, id)| ids.binary_search(id).is_ok())
             .map(|(index, _, _)| index)
@@ -1355,7 +1491,7 @@ fn set_categories(
     categories: impl IntoIterator<Item = String>,
 ) {
     remove_all(component, &ICalendarProperty::Categories);
-    let values: SmallVec<[ICalendarValue; 1]> =
+    let values: SmallVec<ICalendarValue, 1> =
         categories.into_iter().map(ICalendarValue::Text).collect();
     if !values.is_empty() {
         component.entries.push(ICalendarEntry {
@@ -1398,6 +1534,20 @@ fn set_rsvp(ical: &mut ICalendar, owner: &[String], requested: bool) {
         if requested {
             entry.params.push(ICalendarParameter::rsvp(true));
         }
+    }
+}
+
+fn set_description(
+    component: &mut ICalendarComponent,
+    edit: Option<&Edit<String>>,
+    html: Option<&str>,
+) {
+    match (html, edit) {
+        (Some(html), Some(Edit::Set(text))) => set_html_description(component, html, Some(text)),
+        (Some(html), Some(Edit::Remove) | None) => set_html_description(component, html, None),
+        (None, Some(Edit::Set(text))) => set_text(component, ICalendarProperty::Description, text),
+        (None, Some(Edit::Remove)) => set_text(component, ICalendarProperty::Description, ""),
+        (None, None) => {}
     }
 }
 

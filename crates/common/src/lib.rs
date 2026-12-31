@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
  * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
  */
@@ -7,11 +7,13 @@
 #![warn(clippy::large_futures)]
 
 use crate::auth::{AccessTokenInner, EmailAddress, TokenScope};
+use crate::brand::BrandCache;
+use crate::cache::video::VideoTokens;
 use crate::manager::application::WebApplications;
 use crate::network::asn::AsnGeoLookupData;
 use crate::network::memory::MemoryBudget;
 // SPDX-SnippetBegin
-// SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+// SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
 // SPDX-License-Identifier: LicenseRef-SEL
 #[cfg(feature = "enterprise")]
 use crate::auth::TenantCache;
@@ -81,16 +83,8 @@ use utils::{
     snowflake::SnowflakeIdGenerator,
 };
 
-// SPDX-SnippetBegin
-// SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
-// SPDX-License-Identifier: LicenseRef-SEL
-#[cfg(feature = "enterprise")]
-use bytes::Bytes;
-#[cfg(feature = "enterprise")]
-use manager::application::Resource;
-// SPDX-SnippetEnd
-
 pub mod auth;
+pub mod brand;
 pub mod cache;
 pub mod config;
 pub mod expr;
@@ -105,7 +99,7 @@ pub mod storage;
 pub mod telemetry;
 
 // SPDX-SnippetBegin
-// SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+// SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
 // SPDX-License-Identifier: LicenseRef-SEL
 
 #[cfg(feature = "enterprise")]
@@ -120,7 +114,7 @@ pub static VERSION_PUBLIC: &str = "1.0.0";
 
 pub static USER_AGENT: &str = "Stalwart/1.0.0";
 pub static DAEMON_NAME: &str = concat!("Stalwart v", env!("CARGO_PKG_VERSION"),);
-pub static PROD_ID: &str = "-//Stalwart Labs LLC//Stalwart Server//EN";
+pub static PROD_ID: &str = "-//Stalwart Labs//Stalwart Server//EN";
 
 /*
 
@@ -171,7 +165,6 @@ pub const KV_OAUTH_CIMD: u8 = 18;
 pub const KV_RATE_LIMIT_CIMD: u8 = 19;
 pub const KV_KEY_LOOKUP: u8 = 20;
 pub const KV_LOCK_RESOURCE_BOOKING: u8 = 21;
-pub const KV_LOCK_CREATE: u8 = 22;
 #[cfg(feature = "exchange")]
 pub const KV_EXCHANGE_SESSION: u8 = 23;
 #[cfg(feature = "exchange")]
@@ -180,6 +173,10 @@ pub const KV_LOCK_EXCHANGE_SESSION: u8 = 24;
 pub const KV_EXCHANGE_SUBMIT: u8 = 25;
 #[cfg(feature = "exchange")]
 pub const KV_LOCK_EXCHANGE_SUBMIT: u8 = 26;
+pub const KV_LOCK_CONFIG_MIGRATION: u8 = 27;
+pub const KV_RATE_LIMIT_GATEWAY: u8 = 28;
+pub const KV_SCHEDULING: u8 = 29;
+pub const KV_RATE_LIMIT_SCHEDULING: u8 = 30;
 /// naMailu fork (#16): relay message id (local part) -> our original Message-ID.
 pub const KV_NAMAILU_RELAY_ID: u8 = 200;
 /// naMailu fork (#16): replies may come months later.
@@ -232,7 +229,7 @@ pub struct Data {
     pub queue_status: AtomicBool,
 
     pub applications: WebApplications,
-    pub logos: Mutex<AHashMap<Box<str>, LogoCache>>,
+    pub brands: Mutex<BrandCache>,
 
     pub smtp_connectors: TlsConnectors,
     pub memory_budget: MemoryBudget,
@@ -240,19 +237,7 @@ pub struct Data {
     pub exchange_sessions: ExchangeSessions,
 
     pub harvest_tasks: Arc<Semaphore>,
-}
-
-#[derive(Clone)]
-pub struct LogoCache {
-    domain_id: u32,
-    // SPDX-SnippetBegin
-    // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
-    // SPDX-License-Identifier: LicenseRef-SEL
-    #[cfg(feature = "enterprise")]
-    tenant_id: Option<u32>,
-    #[cfg(feature = "enterprise")]
-    data: Option<Resource<Bytes>>,
-    // SPDX-SnippetEnd
+    pub video_tokens: VideoTokens,
 }
 
 pub struct Caches {
@@ -283,7 +268,7 @@ pub struct Caches {
     pub accounts: Cache<u32, Arc<AccountCache>>,
     pub roles: Cache<u32, Arc<RoleCache>>,
     // SPDX-SnippetBegin
-    // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+    // SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
     // SPDX-License-Identifier: LicenseRef-SEL
     #[cfg(feature = "enterprise")]
     pub tenants: Cache<u32, Arc<TenantCache>>,
@@ -468,6 +453,7 @@ impl Ipc {
 pub struct TlsConnectors {
     pub pki_verify: TlsConnector,
     pub dummy_verify: TlsConnector,
+    pub dane_verify: TlsConnector,
 }
 
 pub struct NameWrapper(pub String);
@@ -610,6 +596,7 @@ pub enum GroupwareResourceMetadata {
         preferences: ArenaRef,
         etag: u32,
         metadata: MetadataKinds,
+        components: CalendarComponents,
     },
     CalendarEvent {
         names: ArenaRef,
@@ -645,6 +632,17 @@ pub enum GroupwareResourceMetadata {
         etag: u32,
         flags: u16,
     },
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[repr(u8)]
+pub enum CalendarComponents {
+    #[default]
+    Other,
+    Any,
+    Events,
+    Tasks,
+    EventsAndTasks,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -685,7 +683,7 @@ pub struct Core {
     pub blob: BlobConfig,
 
     // SPDX-SnippetBegin
-    // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+    // SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
     // SPDX-License-Identifier: LicenseRef-SEL
     #[cfg(feature = "enterprise")]
     pub enterprise: Option<enterprise::Enterprise>,

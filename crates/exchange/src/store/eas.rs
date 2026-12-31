@@ -1,7 +1,7 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
- * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
+ * SPDX-License-Identifier: AGPL-3.0-only
  */
 
 use super::{
@@ -135,8 +135,8 @@ impl ArchiveCompression for EasSharedState {}
 pub const EAS_DEVICE_SEEN_INTERVAL: u64 = 24 * 60 * 60;
 pub const EAS_DEVICE_EVICTION_IDLE: u64 = 7 * EAS_DEVICE_SEEN_INTERVAL;
 
-type DevicesSeen = SmallVec<[(u16, u64); 16]>;
-type Evicted = SmallVec<[u16; 1]>;
+type DevicesSeen = SmallVec<(u16, u64), 16>;
+type Evicted = SmallVec<u16, 1>;
 
 impl ArchiveCompression for EasDeviceState {}
 impl ArchiveCompression for EasFolderState {}
@@ -283,11 +283,21 @@ pub trait EasStore: Sync + Send {
     where
         CB: FnMut(ExchangeFolder, &ArchivedEasFolderState) -> trc::Result<bool> + Send + Sync;
 
-    fn remove_eas_device(
+    fn remove_eas_device<F>(
         &self,
         account_id: u32,
         slot: u16,
-    ) -> impl Future<Output = trc::Result<()>> + Send;
+        allow: F,
+    ) -> impl Future<Output = trc::Result<DeviceRemoval>> + Send
+    where
+        F: Fn(&EasDevice) -> bool + Send + Sync;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeviceRemoval {
+    Removed,
+    Missing,
+    Refused,
 }
 
 impl EasStore for Server {
@@ -473,14 +483,34 @@ impl EasStore for Server {
             .caused_by(trc::location!())
     }
 
-    async fn remove_eas_device(&self, account_id: u32, slot: u16) -> trc::Result<()> {
-        self.update_exchange_account(account_id, |account| {
-            account.devices.retain(|device| device.slot != slot);
-            Ok(())
-        })
-        .await?;
-        self.mark_exchange_stale(account_id);
-        delete_device_state(self, account_id, slot).await
+    async fn remove_eas_device<F>(
+        &self,
+        account_id: u32,
+        slot: u16,
+        allow: F,
+    ) -> trc::Result<DeviceRemoval>
+    where
+        F: Fn(&EasDevice) -> bool + Send + Sync,
+    {
+        let (_, removal) = self
+            .update_exchange_account(account_id, |account| {
+                let Some(device) = account.devices.iter().find(|device| device.slot == slot) else {
+                    return Ok(DeviceRemoval::Missing);
+                };
+                if !allow(device) {
+                    return Ok(DeviceRemoval::Refused);
+                }
+                account.devices.retain(|device| device.slot != slot);
+                Ok(DeviceRemoval::Removed)
+            })
+            .await?;
+        match removal {
+            DeviceRemoval::Removed => self.mark_exchange_stale(account_id),
+            DeviceRemoval::Missing => {}
+            DeviceRemoval::Refused => return Ok(removal),
+        }
+        delete_device_state(self, account_id, slot).await?;
+        Ok(removal)
     }
 }
 

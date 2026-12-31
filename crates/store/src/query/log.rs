@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
  * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
  */
@@ -455,6 +455,14 @@ impl Changes {
                     index.remove(&id);
                     self.discard(pos);
                     self.live -= 1;
+                    return;
+                }
+                Change::InsertContainer(_) if is_delete => {
+                    self.changes[pos] = Change::UpdateContainer(id);
+                    return;
+                }
+                Change::InsertItem(_) if is_delete => {
+                    self.changes[pos] = Change::UpdateItem(id);
                     return;
                 }
                 _ => {

@@ -1,7 +1,7 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
- * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
+ * SPDX-License-Identifier: AGPL-3.0-only
  */
 
 use crate::mapi::prop::PropTag;
@@ -26,13 +26,16 @@ pub const SEND_RICH_INFO: PropTag = PropTag(0x3A40_000B);
 pub const SEND_INTERNET_ENCODING: PropTag = PropTag(0x3A71_0003);
 pub const MAPPING_SIGNATURE: PropTag = PropTag(0x0FF8_0102);
 pub const PROXY_ADDRESSES: PropTag = PropTag(0x800F_101F);
+pub const HOME_MESSAGE_DATABASE: PropTag = PropTag(0x8006_001F);
 pub const OBJECT_DISTINGUISHED_NAME: PropTag = PropTag(0x803C_001F);
 pub const IS_MASTER: PropTag = PropTag(0xFFFB_000B);
 pub const PARENT_ENTRY_ID: PropTag = PropTag(0xFFFC_0102);
 pub const CONTAINER_ID: PropTag = PropTag(0xFFFD_0003);
+pub const ROOM_CONTAINERS: PropTag = PropTag(0x8C96_101F);
 
 pub const DT_MAILUSER: u32 = 0x0000_0000;
 pub const DT_DISTLIST: u32 = 0x0000_0001;
+pub const DT_ORGANIZATION: u32 = 0x0000_0004;
 pub const DT_ROOM: u32 = 0x0000_0007;
 pub const DT_EQUIPMENT: u32 = 0x0000_0008;
 pub const DTE_FLAG_ACL_CAPABLE: u32 = 0x4000_0000;

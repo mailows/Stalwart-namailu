@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
  * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
  */
@@ -14,7 +14,7 @@ use crate::{
         telemetry::Telemetry,
     },
     ipc::{BroadcastEvent, PushEvent, QueueEvent, ReportingEvent, TrainTaskController},
-    manager::defaults::BootstrapDefaults,
+    manager::{defaults::BootstrapDefaults, migrate::ConfigMigration},
 };
 use arc_swap::ArcSwap;
 use compact_str::CompactString;
@@ -192,6 +192,14 @@ impl BootManager {
 
         // Parse storage
         let storage = Storage::parse(&mut bootstrap).await;
+        if import_export == StoreOp::None
+            && !bootstrap.registry.is_bootstrap_mode()
+            && !bootstrap.registry.is_recovery_mode()
+        {
+            ConfigMigration::run(&mut bootstrap, &storage.data, &storage.memory)
+                .await
+                .failed("Configuration migration failed");
+        }
         let (ipc, ipc_rxs) = build_ipc(!storage.coordinator.is_none());
 
         // Parse telemetry
@@ -207,7 +215,7 @@ impl BootManager {
                 // Enable telemetry
 
                 // SPDX-SnippetBegin
-                // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+                // SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
                 // SPDX-License-Identifier: LicenseRef-SEL
                 #[cfg(feature = "enterprise")]
                 telemetry.enable(core.is_enterprise_edition());

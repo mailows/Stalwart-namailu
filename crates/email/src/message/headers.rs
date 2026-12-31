@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
  * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
  */
@@ -89,12 +89,16 @@ impl<'x> BuildHeader<'x> for MessageBuilder<'x> {
             (HeaderForm::Date, false, Value::Element(EmailValue::Date(value))) => {
                 self.header(header.header, Date::new(value.timestamp()))
             }
-            (HeaderForm::Date, true, Value::Array(value)) => self.headers(
-                header.header,
-                value
-                    .into_iter()
-                    .filter_map(|v| Date::new(unwrap_date(v)?.timestamp()).into()),
-            ),
+            (HeaderForm::Date, true, Value::Array(value))
+                if !value.iter().any(|v| matches!(v, Value::Str(_))) =>
+            {
+                self.headers(
+                    header.header,
+                    value
+                        .into_iter()
+                        .filter_map(|v| Date::new(unwrap_date(v)?.timestamp()).into()),
+                )
+            }
             (HeaderForm::Text, false, Value::Str(value)) => {
                 self.header(header.header, Text::from(value))
             }
@@ -198,3 +202,8 @@ pub(crate) fn unwrap_date(value: Value<'_, EmailProperty, EmailValue>) -> Option
         _ => None,
     }
 }
+
+#[cfg(all(test, stalwart_tests))]
+#[rustfmt::skip]
+#[path = "../../../../../stalwart-tests/unit/email/src/message/headers/tests.rs"]
+mod tests;

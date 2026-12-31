@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
  * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
  */
@@ -12,7 +12,7 @@ impl BlobStore {
     pub async fn build(bp: &mut Bootstrap) -> Option<Self> {
         let result = match bp.setting_infallible::<structs::BlobStore>().await {
             structs::BlobStore::Default => return Some(BlobStore::Store(bp.data_store.clone())),
-            #[cfg(feature = "foundation")]
+            #[cfg(feature = "foundationdb")]
             structs::BlobStore::FoundationDb(foundation_db_store) => {
                 crate::backend::foundationdb::FdbStore::open_shared(
                     foundation_db_store,
@@ -44,7 +44,7 @@ impl BlobStore {
                 FsStore::open(file_system_store).await
             }
             // SPDX-SnippetBegin
-            // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+            // SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
             // SPDX-License-Identifier: LicenseRef-SEL
             #[cfg(feature = "enterprise")]
             structs::BlobStore::Sharded(store) => {
@@ -67,7 +67,7 @@ impl BlobStore {
     }
 
     // SPDX-SnippetBegin
-    // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+    // SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
     // SPDX-License-Identifier: LicenseRef-SEL
     #[cfg(feature = "enterprise")]
     pub fn downgrade_store(self) -> BlobStore {

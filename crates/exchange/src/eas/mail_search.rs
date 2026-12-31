@@ -1,7 +1,7 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
- * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
+ * SPDX-License-Identifier: AGPL-3.0-only
  */
 
 use super::{context::EasContext, sync::estimate::mail_folder};
@@ -151,7 +151,7 @@ impl MailSearch {
             .by_ref()
             .take(MAX_TEXT_TOKENS.saturating_sub(self.tokens))
             .peekable();
-        let mut terms = SmallVec::<[TextTerm<'_>; MAX_TEXT_TOKENS]>::new();
+        let mut terms = SmallVec::<TextTerm<'_>, MAX_TEXT_TOKENS>::new();
         while let Some(token) = taken.next() {
             self.tokens += 1;
             let position = match taken.peek() {

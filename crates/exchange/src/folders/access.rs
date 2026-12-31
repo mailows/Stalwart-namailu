@@ -1,7 +1,7 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
- * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
+ * SPDX-License-Identifier: AGPL-3.0-only
  */
 
 use super::{
@@ -62,7 +62,7 @@ impl LogonAccess {
 impl FolderRights {
     pub(crate) const ACCESS_MODIFY: i32 = 0x01;
     const ACCESS_READ: i32 = 0x02;
-    const ACCESS_DELETE: i32 = 0x04;
+    pub(crate) const ACCESS_DELETE: i32 = 0x04;
     const ACCESS_CREATE_HIERARCHY: i32 = 0x08;
     const ACCESS_CREATE_CONTENTS: i32 = 0x10;
     const ACCESS_CREATE_ASSOCIATED: i32 = 0x20;
@@ -112,6 +112,14 @@ impl FolderRights {
             self.restrict_items(access_token, entry.node),
             |rights, (right, _)| rights.without(right),
         )
+    }
+
+    pub fn edits_items(self, node: FolderNode) -> bool {
+        self.message_access(node, false) & Self::ACCESS_MODIFY != 0
+    }
+
+    pub fn deletes_items(self, node: FolderNode) -> bool {
+        self.message_access(node, false) & Self::ACCESS_DELETE != 0
     }
 
     pub fn message_access(self, node: FolderNode, associated: bool) -> i32 {

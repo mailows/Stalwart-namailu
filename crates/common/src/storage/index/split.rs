@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
  * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
  */
@@ -165,6 +165,15 @@ where
             current: SplitCurrent::MetaOnly(current_meta),
             changes,
         }
+    }
+
+    pub fn with_new_etag(mut self) -> Self {
+        let (GroupwareWrite::Full { meta, .. } | GroupwareWrite::MetaOnly(meta)) =
+            &mut self.changes;
+        let etags = (u64::from(self.current.meta().inner.etag()) << u32::BITS)
+            | u64::from(meta.etag_value());
+        meta.set_etag(content_hash(&etags.to_be_bytes()));
+        self
     }
 
     pub fn etag(&self) -> String {

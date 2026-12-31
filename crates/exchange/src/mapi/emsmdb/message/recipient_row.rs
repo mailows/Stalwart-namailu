@@ -1,7 +1,7 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
- * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
+ * SPDX-License-Identifier: AGPL-3.0-only
  */
 
 use exchange_proto::{
@@ -58,7 +58,7 @@ pub const RECIPIENT_COLUMNS: [PropTag; COLUMNS.len()] = {
 
 pub struct RecipientColumnWriter<'a> {
     columns: &'a [PropTag],
-    fallbacks: SmallVec<[Option<Fallback>; 32]>,
+    fallbacks: SmallVec<Option<Fallback>, 32>,
 }
 
 impl<'a> RecipientColumnWriter<'a> {

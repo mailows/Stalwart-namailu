@@ -1,7 +1,7 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
- * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
+ * SPDX-License-Identifier: AGPL-3.0-only
  */
 
 use super::{
@@ -171,13 +171,11 @@ pub struct SearchResultsSummary<'x> {
 impl SearchResultsSummary<'_> {
     pub fn start(w: &mut XmlWriter<'_>) {
         w.start(M, "SearchResults");
-        w.start("", "Items")
-            .ns_decl("", Ns::Types.uri())
-            .ns_decl(XSI, Ns::Xsi.uri());
+        w.start(T, "Items").ns_decl(XSI, Ns::Xsi.uri());
     }
 
     pub fn finish(&self, w: &mut XmlWriter<'_>) {
-        w.end("", "Items");
+        w.end(T, "Items");
         w.leaf_bool(T, "MoreResultsAvailable", self.more_results);
         w.leaf_i64(T, "RefinerTelemetryBatchId", 0);
         w.leaf_i64(T, "SearchResultsCount", count(self.count));

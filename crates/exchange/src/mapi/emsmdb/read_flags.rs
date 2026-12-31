@@ -1,7 +1,7 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
- * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
+ * SPDX-License-Identifier: AGPL-3.0-only
  */
 
 use super::{
@@ -16,8 +16,8 @@ use crate::{
     mail::{CommitOutcome, FlagEdit, FlagOutcome, MailEdits, SEEN_BIT},
     mapi::ids::{IdSpace, MapiId},
     receipt::{
-        Receipt, ReceiptAction, ReceiptMode, ReceiptRequests, ReceiptSender, may_send_receipts,
-        receipt_pending, sent_manually,
+        Receipt, ReceiptAction, ReceiptKind, ReceiptMode, ReceiptRequests, ReceiptSender,
+        may_send_receipts, receipt_pending, sent_manually,
     },
     store::{FolderKind, FolderRef},
 };
@@ -78,7 +78,7 @@ struct ReadPass<'a> {
     requests: &'a mut ReceiptRequests,
     edits: MailEdits,
     failed: Option<ErrorCode>,
-    receipts: SmallVec<[(u32, ReceiptMode); 4]>,
+    receipts: SmallVec<(u32, ReceiptMode), 4>,
 }
 
 const SUPPRESS_RECEIPT: u8 = 0x01;
@@ -234,7 +234,7 @@ impl RopContext<'_, '_> {
             Some(_) => return Err(RopError::Code(ErrorCode::NOT_SUPPORTED)),
             None => return Err(RopError::Code(ErrorCode::NULL_OBJECT)),
         };
-        let mut ids: SmallVec<[u32; 16]> = SmallVec::new();
+        let mut ids: SmallVec<u32, 16> = SmallVec::new();
         let mut partial = false;
         let view = self.mailbox(mailbox_id).await?;
         for eid in request.message_ids.iter() {
@@ -468,7 +468,14 @@ impl RopContext<'_, '_> {
                                 ) {
                                     for (document_id, mode) in receipts {
                                         if let Some(request) = requests.take(document_id) {
-                                            sender.send(document_id, mode, request).await;
+                                            sender
+                                                .send(
+                                                    document_id,
+                                                    ReceiptKind::Displayed,
+                                                    mode,
+                                                    request,
+                                                )
+                                                .await;
                                         }
                                     }
                                 }

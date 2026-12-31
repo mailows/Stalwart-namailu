@@ -1,15 +1,17 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
  * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
  */
 
-use super::propfind::PrincipalPropFind;
-use common::{Server, auth::AccessToken};
-use dav_proto::schema::{
-    property::{DavProperty, PrincipalProperty, WebDavProperty},
-    request::{FilterTest, PrincipalPropertySearch, PropFind},
-    response::MultiStatus,
+use crate::request::DavRequest;
+use dav_proto::{
+    Return,
+    schema::{
+        property::{DavProperty, PrincipalProperty, WebDavProperty},
+        request::{FilterTest, PrincipalPropertySearch, PropFind},
+        response::MultiStatus,
+    },
 };
 use groupware::strip_mailto_scheme;
 use http_proto::HttpResponse;
@@ -19,25 +21,9 @@ use store::{registry::RegistryQuery, roaring::RoaringBitmap};
 use trc::AddContext;
 use types::collection::Collection;
 
-pub(crate) trait PrincipalPropSearch: Sync + Send {
-    fn handle_principal_property_search(
+impl DavRequest<'_> {
+    pub(crate) async fn handle_principal_property_search(
         &self,
-        access_token: &AccessToken,
-        request: PrincipalPropertySearch,
-    ) -> impl Future<Output = crate::Result<HttpResponse>> + Send;
-
-    fn principal_property_matches(
-        &self,
-        access_token: &AccessToken,
-        property: &DavProperty,
-        text: &str,
-    ) -> impl Future<Output = crate::Result<RoaringBitmap>> + Send;
-}
-
-impl PrincipalPropSearch for Server {
-    async fn handle_principal_property_search(
-        &self,
-        access_token: &AccessToken,
         mut request: PrincipalPropertySearch,
     ) -> crate::Result<HttpResponse> {
         let mut matches: Option<RoaringBitmap> = None;
@@ -49,7 +35,7 @@ impl PrincipalPropSearch for Server {
                     break 'outer;
                 }
                 let ids = self
-                    .principal_property_matches(access_token, property, &search.match_)
+                    .principal_property_matches(property, &search.match_)
                     .await?;
                 matches = Some(match (matches, request.test) {
                     (None, _) => ids,
@@ -59,12 +45,14 @@ impl PrincipalPropSearch for Server {
             }
         }
 
-        let mut response = MultiStatus::new(Vec::with_capacity(16));
+        let mut response = MultiStatus::default();
         if let Some(mut ids) = matches {
-            if !self.core.groupware.allow_directory_query
-                && !access_token.has_permission(Permission::SysAccountQuery)
+            if !self.server.core.groupware.allow_directory_query
+                && !self
+                    .access_token
+                    .has_permission(Permission::SysAccountQuery)
             {
-                ids &= RoaringBitmap::from_iter(access_token.all_ids());
+                ids &= RoaringBitmap::from_iter(self.access_token.all_ids());
             }
 
             if !ids.is_empty() {
@@ -75,23 +63,22 @@ impl PrincipalPropSearch for Server {
                 }
                 let request = PropFind::Prop(request.properties);
                 self.prepare_principal_propfind_response(
-                    access_token,
                     Collection::Principal,
                     ids.into_iter(),
                     &request,
+                    Return::Default,
                     &mut response,
                 )
                 .await?;
             }
         }
 
-        Ok(HttpResponse::new(StatusCode::MULTI_STATUS).with_xml_body(response.to_string()))
+        Ok(HttpResponse::new(StatusCode::MULTI_STATUS).with_xml_body(response.into_xml()))
     }
 
     #[cfg_attr(not(feature = "enterprise"), allow(unused_variables))]
-    async fn principal_property_matches(
+    pub(crate) async fn principal_property_matches(
         &self,
-        access_token: &AccessToken,
         property: &DavProperty,
         text: &str,
     ) -> crate::Result<RoaringBitmap> {
@@ -102,21 +89,23 @@ impl PrincipalPropSearch for Server {
                 if address.contains('@') {
                     let mut matches = RoaringBitmap::new();
                     if let Some(account_id) = self
+                        .server
                         .account_id_from_email(address, false)
                         .await
                         .caused_by(trc::location!())?
                     {
                         // SPDX-SnippetBegin
-                        // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+                        // SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
                         // SPDX-License-Identifier: LicenseRef-SEL
                         #[cfg(feature = "enterprise")]
-                        let is_allowed = access_token.tenant_id().is_none()
+                        let is_allowed = self.access_token.tenant_id().is_none()
                             || self
+                                .server
                                 .account(account_id)
                                 .await
                                 .caused_by(trc::location!())?
                                 .id_tenant
-                                == access_token.tenant_id();
+                                == self.access_token.tenant_id();
                         // SPDX-SnippetEnd
                         #[cfg(not(feature = "enterprise"))]
                         let is_allowed = true;
@@ -141,12 +130,13 @@ impl PrincipalPropSearch for Server {
                 };
                 let query = RegistryQuery::new(ObjectType::Account);
                 // SPDX-SnippetBegin
-                // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+                // SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
                 // SPDX-License-Identifier: LicenseRef-SEL
                 #[cfg(feature = "enterprise")]
-                let query = query.with_tenant(access_token.tenant_id());
+                let query = query.with_tenant(self.access_token.tenant_id());
                 // SPDX-SnippetEnd
                 return self
+                    .server
                     .registry()
                     .query::<RoaringBitmap>(query.equal(*property, *value))
                     .await
@@ -162,12 +152,13 @@ impl PrincipalPropSearch for Server {
 
         let query = RegistryQuery::new(ObjectType::Account);
         // SPDX-SnippetBegin
-        // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+        // SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
         // SPDX-License-Identifier: LicenseRef-SEL
         #[cfg(feature = "enterprise")]
-        let query = query.with_tenant(access_token.tenant_id());
+        let query = query.with_tenant(self.access_token.tenant_id());
         // SPDX-SnippetEnd
-        self.registry()
+        self.server
+            .registry()
             .query::<RoaringBitmap>(query.text(Property::Text, text))
             .await
             .caused_by(trc::location!())

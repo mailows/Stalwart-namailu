@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
  * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
  */
@@ -8,40 +8,33 @@ use calcard::{
     common::timezone::Tz,
     icalendar::{
         ArchivedICalendar, ArchivedICalendarComponent, ICalendar, ICalendarComponent,
-        ICalendarComponentType, ICalendarProperty, ICalendarValue,
+        object::ObjectKind,
     },
     jscalendar::{JSCalendar, JSCalendarProperty, JSCalendarType, JSCalendarValue},
 };
-use common::{DavName, GroupwareResources, Server, storage::dav::CachedUid};
-use groupware::calendar::{
-    CalendarEventContent,
-    expand::{ComponentRecurrenceId, RecurrenceKey},
-    index::ICalendarObjectUid,
-};
-use jmap_proto::error::set::SetError;
+use groupware::calendar::expand::{ComponentRecurrenceId, RecurrenceKey};
 use jmap_tools::{Key, Map, Value};
-use std::borrow::Cow;
-use store::{
-    ValueKey,
-    ahash::{AHashMap, AHashSet},
-    write::{Archive, ArchiveBytes},
-};
-use trc::AddContext;
-use types::{blob::BlobId, collection::Collection, field::CalendarEventField, id::Id};
-
-pub(super) type EventMap<'x> = Map<'x, JSCalendarProperty<Id>, JSCalendarValue<Id, BlobId>>;
-pub(super) type EventValue<'x> = Value<'x, JSCalendarProperty<Id>, JSCalendarValue<Id, BlobId>>;
+use types::{blob::BlobId, id::Id};
 
 pub mod copy;
+pub(crate) mod error;
 pub mod get;
 pub mod hidden;
+mod lossless;
+mod occurrence;
 pub mod parse;
 pub mod privacy;
 pub mod query;
 pub mod server_set;
 pub mod set;
-pub mod user;
+mod source;
+mod uid;
 pub mod validate;
+
+pub use self::uid::UidIndex;
+
+pub(super) type EventMap<'x> = Map<'x, JSCalendarProperty<Id>, JSCalendarValue<Id, BlobId>>;
+pub(super) type EventValue<'x> = Value<'x, JSCalendarProperty<Id>, JSCalendarValue<Id, BlobId>>;
 
 pub trait CalendarSyntheticId {
     fn new(key: RecurrenceKey, document_id: u32) -> Self;
@@ -65,163 +58,6 @@ impl CalendarSyntheticId for Id {
     }
 }
 
-enum UidEntry {
-    Stored {
-        document_id: u32,
-        calendar_ids: Vec<u32>,
-    },
-    Created {
-        calendar_ids: Vec<u32>,
-        recurrence_ids: Vec<i64>,
-    },
-}
-
-#[derive(Default)]
-pub struct UidIndex<'x>(AHashMap<Cow<'x, str>, Vec<UidEntry>>);
-
-impl<'x> UidIndex<'x> {
-    pub fn new<'y>(
-        resources: &'x GroupwareResources,
-        cached_uids: impl IntoIterator<Item = Cow<'y, str>>,
-    ) -> Self {
-        let uids = cached_uids.into_iter().collect::<AHashSet<_>>();
-        let mut index = AHashMap::with_capacity(uids.len());
-        if !uids.is_empty() {
-            for resource in resources.resources.iter_run(false) {
-                if let Some(uid) = resource.uid().filter(|uid| uids.contains(*uid)) {
-                    index
-                        .entry(Cow::Borrowed(uid))
-                        .or_insert_with(Vec::new)
-                        .push(UidEntry::Stored {
-                            document_id: resource.document_id(),
-                            calendar_ids: resource
-                                .child_names()
-                                .iter()
-                                .map(|name| name.parent_id)
-                                .collect(),
-                        });
-                }
-            }
-        }
-        UidIndex(index)
-    }
-
-    fn documents(&self, uid: &str) -> &[UidEntry] {
-        self.0
-            .get(uid.cached_uid().as_ref())
-            .map_or(&[], Vec::as_slice)
-    }
-
-    pub fn record(&mut self, ical: &ICalendar, calendar_ids: &[u32]) {
-        let Some(uid) = ical.object_uid().map(CachedUid::cached_uid) else {
-            return;
-        };
-        let entry = UidEntry::Created {
-            calendar_ids: calendar_ids.to_vec(),
-            recurrence_ids: ical.instance_recurrence_ids(),
-        };
-        match self.0.get_mut(uid.as_ref()) {
-            Some(entries) => entries.push(entry),
-            None => {
-                self.0.insert(Cow::Owned(uid.into_owned()), vec![entry]);
-            }
-        }
-    }
-
-    pub async fn assert_is_unique(
-        &self,
-        server: &Server,
-        account_id: u32,
-        ical: &ICalendar,
-        names: &[DavName],
-        document_id: Option<u32>,
-        will_destroy: &[Id],
-    ) -> trc::Result<Result<(), SetError<JSCalendarProperty<Id>>>> {
-        let Some(uid) = ical.object_uid() else {
-            return Ok(Ok(()));
-        };
-        let instances = ical.instance_recurrence_ids();
-        let is_distinct_instance = |recurrence_ids: &[i64]| {
-            !instances.is_empty()
-                && !recurrence_ids.is_empty()
-                && !recurrence_ids
-                    .iter()
-                    .any(|recurrence_id| instances.contains(recurrence_id))
-        };
-
-        for entry in self.documents(uid) {
-            let (calendar_ids, is_distinct) = match entry {
-                UidEntry::Created {
-                    calendar_ids,
-                    recurrence_ids,
-                } => (calendar_ids, is_distinct_instance(recurrence_ids)),
-                UidEntry::Stored {
-                    document_id: stored_id,
-                    calendar_ids,
-                } => {
-                    if document_id == Some(*stored_id)
-                        || will_destroy
-                            .iter()
-                            .any(|id| !id.is_synthetic() && id.document_id() == *stored_id)
-                    {
-                        continue;
-                    }
-                    let stored_content = server
-                        .store()
-                        .get_value::<Archive<ArchiveBytes>>(ValueKey::property(
-                            account_id,
-                            Collection::CalendarEvent,
-                            *stored_id,
-                            CalendarEventField::Content,
-                        ))
-                        .await?;
-                    let recurrence_ids = stored_content
-                        .as_ref()
-                        .map(|content| content.unarchive::<CalendarEventContent>())
-                        .transpose()
-                        .caused_by(trc::location!())?
-                        .map(|content| content.data.event.instance_recurrence_ids())
-                        .unwrap_or_default();
-                    (calendar_ids, is_distinct_instance(&recurrence_ids))
-                }
-            };
-
-            if !is_distinct {
-                return Ok(Err(duplicate_uid(uid)));
-            }
-
-            if let Some(calendar_id) = names
-                .iter()
-                .map(DavName::parent_id)
-                .find(|calendar_id| calendar_ids.contains(calendar_id))
-            {
-                return Ok(Err(shared_uid_calendar(uid, calendar_id)));
-            }
-        }
-
-        Ok(Ok(()))
-    }
-}
-
-fn duplicate_uid(uid: &str) -> SetError<JSCalendarProperty<Id>> {
-    SetError::invalid_properties()
-        .with_property(JSCalendarProperty::Uid)
-        .with_description(format!("An event with UID {uid} already exists."))
-}
-
-fn shared_uid_calendar(uid: &str, calendar_id: u32) -> SetError<JSCalendarProperty<Id>> {
-    SetError::invalid_properties()
-        .with_property(JSCalendarProperty::CalendarIds)
-        .with_description(format!(
-            concat!(
-                "Another occurrence of UID {} is already stored in calendar {}. ",
-                "Events that share a UID have to be in different calendars."
-            ),
-            uid,
-            Id::from(calendar_id)
-        ))
-}
-
 pub(super) trait JSCalendarEntries<'x> {
     fn new_event() -> Self;
 
@@ -229,7 +65,11 @@ pub(super) trait JSCalendarEntries<'x> {
 
     fn first_entry_mut(&mut self) -> Option<&mut EventValue<'x>>;
 
+    fn entries(&self) -> &[EventValue<'x>];
+
     fn entries_mut(&mut self) -> &mut [EventValue<'x>];
+
+    fn retain_entries(&mut self, keep: impl FnMut(&mut EventValue<'x>) -> bool);
 }
 
 impl<'x> JSCalendarEntries<'x> for JSCalendar<'x, Id, BlobId> {
@@ -247,20 +87,20 @@ impl<'x> JSCalendarEntries<'x> for JSCalendar<'x, Id, BlobId> {
     }
 
     fn first_entry(&self) -> Option<&EventMap<'x>> {
-        self.0
-            .as_object_and_get(&Key::Property(JSCalendarProperty::Entries))
-            .and_then(Value::as_array)
-            .and_then(|entries| entries.first())
-            .and_then(Value::as_object)
+        self.entries().first().and_then(Value::as_object)
     }
 
     fn first_entry_mut(&mut self) -> Option<&mut EventValue<'x>> {
-        self.0
-            .as_object_mut()?
-            .get_mut(&Key::Property(JSCalendarProperty::Entries))?
-            .as_array_mut()?
+        self.entries_mut()
             .first_mut()
             .filter(|entry| entry.as_object().is_some())
+    }
+
+    fn entries(&self) -> &[EventValue<'x>] {
+        self.0
+            .as_object_and_get(&Key::Property(JSCalendarProperty::Entries))
+            .and_then(Value::as_array)
+            .unwrap_or_default()
     }
 
     fn entries_mut(&mut self) -> &mut [EventValue<'x>] {
@@ -270,50 +110,36 @@ impl<'x> JSCalendarEntries<'x> for JSCalendar<'x, Id, BlobId> {
             .and_then(Value::as_array_mut)
             .map_or(&mut [], Vec::as_mut_slice)
     }
+
+    fn retain_entries(&mut self, keep: impl FnMut(&mut EventValue<'x>) -> bool) {
+        if let Some(entries) = self
+            .0
+            .as_object_mut()
+            .and_then(|group| group.get_mut(&Key::Property(JSCalendarProperty::Entries)))
+            .and_then(Value::as_array_mut)
+        {
+            entries.retain_mut(keep);
+        }
+    }
 }
 
-pub(super) fn is_origin(ical: &ICalendar, addresses: &[String]) -> bool {
-    ical.main_component()
-        .and_then(|component| component.property(&ICalendarProperty::Organizer))
-        .and_then(|entry| entry.calendar_address())
-        .is_none_or(|organizer| {
-            addresses
-                .iter()
-                .any(|address| address.eq_ignore_ascii_case(organizer))
-        })
-}
-
-pub(super) trait EventMainComponent {
+pub(super) trait EventInstances {
     type Component: ComponentRecurrenceId;
 
     fn scheduling_components(&self) -> impl Iterator<Item = &Self::Component>;
 
     fn is_override(component: &Self::Component) -> bool;
 
-    fn main_component(&self) -> Option<&Self::Component> {
-        let mut components = self.scheduling_components();
-        let first = components.next()?;
-        if Self::is_override(first) {
-            Some(
-                components
-                    .find(|component| !Self::is_override(component))
-                    .unwrap_or(first),
-            )
-        } else {
-            Some(first)
-        }
-    }
+    fn main_component(&self) -> Option<&Self::Component>;
 
     fn instance_recurrence_ids(&self) -> Vec<i64> {
-        let mut recurrence_ids = Vec::new();
-        for component in self.scheduling_components() {
-            if !Self::is_override(component) {
-                return Vec::new();
-            } else if let Some(recurrence_id) = component.recurrence_id(Tz::Floating) {
-                recurrence_ids.push(recurrence_id.utc);
-            }
+        if !self.scheduling_components().all(Self::is_override) {
+            return Vec::new();
         }
-        recurrence_ids
+        self.scheduling_components()
+            .filter_map(|component| component.recurrence_id(Tz::Floating))
+            .map(|recurrence_id| recurrence_id.utc)
+            .collect()
     }
 
     fn instance_component(&self, recurrence_id: i64) -> Option<&Self::Component> {
@@ -328,7 +154,7 @@ pub(super) trait EventMainComponent {
     }
 }
 
-impl EventMainComponent for ICalendar {
+impl EventInstances for ICalendar {
     type Component = ICalendarComponent;
 
     fn scheduling_components(&self) -> impl Iterator<Item = &ICalendarComponent> {
@@ -340,9 +166,13 @@ impl EventMainComponent for ICalendar {
     fn is_override(component: &ICalendarComponent) -> bool {
         component.is_recurrence_override()
     }
+
+    fn main_component(&self) -> Option<&ICalendarComponent> {
+        self.main_object(ObjectKind::Scheduling)
+    }
 }
 
-impl EventMainComponent for ArchivedICalendar {
+impl EventInstances for ArchivedICalendar {
     type Component = ArchivedICalendarComponent;
 
     fn scheduling_components(&self) -> impl Iterator<Item = &ArchivedICalendarComponent> {
@@ -354,28 +184,10 @@ impl EventMainComponent for ArchivedICalendar {
     fn is_override(component: &ArchivedICalendarComponent) -> bool {
         component.is_recurrence_override()
     }
-}
 
-pub(super) fn detach_iana_timezones(ical: &mut ICalendar) {
-    let Some((root, components)) = ical.components.split_first_mut() else {
-        return;
-    };
-    if root.component_type != ICalendarComponentType::VCalendar {
-        return;
+    fn main_component(&self) -> Option<&ArchivedICalendarComponent> {
+        self.main_object(ObjectKind::Scheduling)
     }
-    root.component_ids.retain(|component_id| {
-        component_id
-            .checked_sub(1)
-            .and_then(|component_id| components.get(component_id as usize))
-            .is_none_or(|component| {
-                component.component_type != ICalendarComponentType::VTimezone
-                    || !component
-                        .property(&ICalendarProperty::Tzid)
-                        .and_then(|entry| entry.values.first())
-                        .and_then(ICalendarValue::as_text)
-                        .is_some_and(|tz_id| Tz::iana(tz_id).is_some())
-            })
-    });
 }
 
 #[cfg(all(test, stalwart_tests))]

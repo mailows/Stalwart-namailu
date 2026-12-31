@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
  * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
  */
@@ -16,6 +16,7 @@ use runtime::{
 use std::{
     borrow::Cow,
     cell::{Cell, RefCell},
+    thread::ThreadId,
 };
 
 pub mod bytecode;
@@ -24,6 +25,7 @@ mod regex;
 pub mod runtime;
 pub mod sieve;
 
+pub use regex::RegexDialect;
 pub use runtime::{
     Action as SieveAction, Arena, Handler, Input, Mailbox, MessageSource, Recipient, Reply, Script,
     Status,
@@ -48,6 +50,8 @@ pub struct Compiler {
     pub(crate) disabled_capabilities: AHashSet<Capability>,
     pub(crate) unknown_capabilities_disabled: bool,
     pub(crate) functions: AHashMap<String, (u32, u32)>,
+    pub(crate) regex_dialect: RegexDialect,
+    pub(crate) max_regex_weight: usize,
 }
 
 pub type Function = for<'x> fn(&Context<'x>, &[Variable<'x>]) -> Variable<'x>;
@@ -55,7 +59,7 @@ pub type Function = for<'x> fn(&Context<'x>, &[Variable<'x>]) -> Variable<'x>;
 #[derive(Default, Clone)]
 pub struct FunctionMap {
     pub(crate) map: AHashMap<String, (u32, u32)>,
-    pub(crate) functions: Vec<Function>,
+    pub(crate) functions: Vec<(Function, u32)>,
 }
 
 #[derive(Debug, Clone)]
@@ -68,7 +72,7 @@ pub struct Runtime {
     pub(crate) metadata: Vec<(Metadata<String>, Cow<'static, str>)>,
     pub(crate) include_scripts: AHashMap<String, Sieve<'static>>,
     pub(crate) local_hostname: Cow<'static, str>,
-    pub(crate) functions: Vec<Function>,
+    pub(crate) functions: Vec<(Function, u32)>,
 
     pub(crate) max_nested_includes: usize,
     pub(crate) cpu_limit: usize,
@@ -87,6 +91,7 @@ pub struct Runtime {
     pub(crate) vacation_use_orig_rcpt: bool,
     pub(crate) vacation_default_subject: Cow<'static, str>,
     pub(crate) vacation_subject_prefix: Cow<'static, str>,
+    pub(crate) regex_dialect: RegexDialect,
 }
 
 pub struct Context<'x> {
@@ -100,6 +105,7 @@ pub struct Context<'x> {
     pub(crate) message_size: usize,
     pub(crate) edits: Edits<'x>,
     pub(crate) body_cache: RefCell<BodyCache<'x>>,
+    pub(crate) kept_container_bytes: Cell<usize>,
     pub(crate) envelope: Vec<(Envelope, Variable<'x>)>,
     pub(crate) metadata: Vec<(Metadata<String>, Cow<'x, str>)>,
 
@@ -135,11 +141,13 @@ pub struct Context<'x> {
     pub(crate) main_message_id: usize,
 
     pub(crate) has_changes: bool,
+    pub(crate) is_enclosed: bool,
     pub(crate) oom: Cell<bool>,
-    pub(crate) dynamic_regexes: RefCell<AHashMap<&'x str, Option<fancy_regex::Regex>>>,
+    pub(crate) dynamic_regexes: RefCell<AHashMap<&'x str, regex::ScriptRegex>>,
+    pub(crate) paid_group_tables: RefCell<Vec<(usize, ThreadId)>>,
     pub(crate) num_redirects: usize,
     pub(crate) num_instructions: usize,
-    pub(crate) num_scanned_bytes: usize,
+    pub(crate) num_scanned_bytes: Cell<usize>,
     pub(crate) num_out_messages: usize,
     pub(crate) has_replied: bool,
 

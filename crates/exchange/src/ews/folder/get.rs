@@ -1,7 +1,7 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
- * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
+ * SPDX-License-Identifier: AGPL-3.0-only
  */
 
 use super::{
@@ -15,30 +15,54 @@ use super::{
 };
 use crate::{
     ews::{
-        context::EwsContext,
+        context::{EwsCaller, EwsContext},
         filter::Filter,
         reply::{RESPONSE_CAPACITY, ews_response},
     },
-    folders::{FolderEntry, FolderTree},
+    folders::{FolderEntry, FolderTree, FolderWrites, SpecialFolder, access::ViewRights},
 };
 use common::Server;
 use exchange_proto::ews::{
     MessageResult, Operation, Paging, Status,
     requests::{find::FindFolder, folder::GetFolder},
     responses::folder::{FindFolderMessage, FindFolderRoot, FolderInfoMessage},
-    schema::{FolderQueryTraversal, IndexBasePoint},
+    schema::{DistinguishedFolderName, FolderQueryTraversal, IndexBasePoint},
     types::view::FolderView,
 };
 use http_proto::HttpResponse;
+use types::type_state::DataType;
 
 const MAX_PAGE: usize = 1000;
 
 pub(crate) async fn get_folder(
     server: &Server,
     ctx: &EwsContext,
+    caller: EwsCaller<'_>,
     request: &GetFolder<'_>,
 ) -> trc::Result<HttpResponse> {
-    let tree = ctx.folder_tree(server).await?;
+    let mut tree = ctx.folder_tree(server).await?;
+    if lacks_archive(ctx, &tree, request) {
+        let account_id = ctx.account.account_id;
+        match server
+            .folder_archive(caller.access_token, account_id)
+            .await?
+        {
+            Ok(_) => {
+                ctx.folders_changed();
+                tree = ctx.folder_tree(server).await?;
+            }
+            Err(err) => {
+                trc::error!(
+                    trc::ResourceEvent::Error
+                        .into_err()
+                        .account_id(account_id)
+                        .ctx(trc::Key::Reason, format!("{err:?}"))
+                        .details("EWS GetFolder found and created no Archive folder")
+                        .caused_by(trc::location!())
+                );
+            }
+        }
+    }
     let listing = if request.folder_ids.iter().any(|id| {
         let selector = FolderSelector::from(id);
         names_shared_root(ctx, selector) || names_other_account(ctx, selector)
@@ -94,6 +118,19 @@ pub(crate) async fn get_folder(
     }
     messages.finish();
     Ok(ews_response(out))
+}
+
+fn lacks_archive(ctx: &EwsContext, tree: &FolderTree, request: &GetFolder<'_>) -> bool {
+    matches!(ctx.access, ViewRights::Owner)
+        && ctx.targets_caller()
+        && ctx.account.data_types.contains(DataType::Email)
+        && tree.special(SpecialFolder::Archive).is_none()
+        && request.folder_ids.iter().any(|id| {
+            matches!(
+                FolderSelector::from(id),
+                FolderSelector::Distinguished(id) if id.name == DistinguishedFolderName::Archive
+            )
+        })
 }
 
 pub(crate) async fn find_folder(

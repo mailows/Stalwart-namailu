@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
  * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
  */
@@ -20,7 +20,7 @@ pub(super) fn is_alphabetic(code: u32) -> bool {
 }
 
 #[inline(always)]
-pub(super) fn is_alphanumeric(ch: char) -> bool {
+pub(crate) fn is_alphanumeric(ch: char) -> bool {
     bmp_bit(&ALPHANUMERIC_BMP, ch as u32).unwrap_or_else(|| ch.is_alphanumeric())
 }
 

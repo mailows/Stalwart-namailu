@@ -1,7 +1,7 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
- * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
+ * SPDX-License-Identifier: AGPL-3.0-only
  */
 
 use std::io::Write;
@@ -77,8 +77,8 @@ pub fn write_bounded_response(out: &mut Vec<u8>, trailer: &DoneTrailer, body: &[
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedStream<'a> {
-    pub tags: SmallVec<[MetaTag; 4]>,
-    pub headers: SmallVec<[(&'a str, &'a str); 4]>,
+    pub tags: SmallVec<MetaTag, 4>,
+    pub headers: SmallVec<(&'a str, &'a str), 4>,
     pub body: &'a [u8],
 }
 

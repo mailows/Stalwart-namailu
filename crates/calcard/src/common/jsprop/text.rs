@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
  * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
  */
@@ -217,7 +217,7 @@ impl<P: PointerProperty> ConvertedKeys<P> for JsonPointer<P> {
             match item {
                 JsonPointerItem::Key(key) => {
                     match key.as_string_key() {
-                        Some(text) if text.contains('/') => {
+                        Some(text) if text.contains('/') && !text.starts_with('/') => {
                             keys.extend(JsonPointer::<P>::parse(text).into_iter().filter_map(
                                 |item| match item {
                                     JsonPointerItem::Key(key) => Some(key),

@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
  * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
  */
@@ -71,9 +71,9 @@ impl Leaf {
                             let mut group = [Some(word), None, None, None];
                             if stemmed {
                                 group[1] = Some(stem_term(&token.word, &mut buf));
-                                if let Some(stem) = &token.stem {
+                                if let Some(stem) = token.stem() {
                                     group[2] = Some(CheekyHash::new(stem.as_bytes()));
-                                    group[3] = Some(stem_term(stem, &mut buf));
+                                    group[3] = Some(stem_term(&stem, &mut buf));
                                 }
                             }
                             groups.push(group);

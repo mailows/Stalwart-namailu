@@ -1,7 +1,7 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
- * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
+ * SPDX-License-Identifier: AGPL-3.0-only
  */
 
 use std::fmt::Write;
@@ -19,6 +19,34 @@ impl OrgDn {
     pub fn as_str(&self) -> &str {
         &self.org
     }
+
+    pub fn dn(&self) -> String {
+        let mut dn = String::with_capacity(ORG_PREFIX.len().saturating_add(self.org.len()));
+        dn.push_str(ORG_PREFIX);
+        dn.push_str(&self.org);
+        dn
+    }
+
+    pub fn object_dn(&self, rdn: &str) -> String {
+        let mut dn = String::with_capacity(
+            ORG_PREFIX
+                .len()
+                .saturating_add(self.org.len())
+                .saturating_add(ADMIN_GROUP.len())
+                .saturating_add(OBJECT_PREFIX.len())
+                .saturating_add(rdn.len()),
+        );
+        dn.push_str(ORG_PREFIX);
+        dn.push_str(&self.org);
+        dn.push_str(ADMIN_GROUP);
+        dn.push_str(OBJECT_PREFIX);
+        dn.push_str(rdn);
+        dn
+    }
+}
+
+pub fn organization_rdn(dn: &[u8]) -> Option<&[u8]> {
+    strip_prefix_ci_bytes(dn, ORG_PREFIX.as_bytes()).filter(|org| is_rdn(org))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -45,6 +73,7 @@ const ADMIN_GROUP: &str = "/ou=Exchange Administrative Group (FYDIBOHF23SPDLT)";
 const RECIPIENTS: &str = "/cn=Recipients";
 const SERVERS: &str = "/cn=Configuration/cn=Servers";
 const OBJECT_PREFIX: &str = "/cn=";
+const PRIVATE_MDB: &str = "/cn=Microsoft Private MDB";
 const OBJECT_RDN: &str = "cn=";
 const ID_HEX_LEN: usize = 16;
 const TAIL_MAX: usize = 47;
@@ -55,6 +84,14 @@ const SERVER_MAILBOX_ID_MAX: usize = 320;
 const CONTAINER_GUID_HEX_LEN: usize = 32;
 const DN_CAPACITY: usize =
     ORG_PREFIX.len() + RDN_MAX + ADMIN_GROUP.len() + SERVERS.len() + OBJECT_PREFIX.len() + RDN_MAX;
+const HOME_MDB_DOMAIN_MAX: usize = SERVER_MAILBOX_ID_MAX - ID_HEX_LEN - 1;
+const HOME_MDB_FIXED_LEN: usize = ORG_PREFIX.len()
+    + ADMIN_GROUP.len()
+    + SERVERS.len()
+    + OBJECT_PREFIX.len()
+    + ID_HEX_LEN
+    + 1
+    + PRIVATE_MDB.len();
 
 impl DnKind {
     fn container(self) -> &'static str {
@@ -67,14 +104,8 @@ impl DnKind {
 
 impl LegacyDn {
     pub fn for_principal(org: &OrgDn, kind: DnKind, id: u64, tail: &str) -> Self {
-        let container = kind.container();
         let mut dn = String::with_capacity(DN_CAPACITY);
-        dn.push_str(ORG_PREFIX);
-        dn.push_str(org.as_str());
-        dn.push_str(ADMIN_GROUP);
-        dn.push_str(container);
-        dn.push_str(OBJECT_PREFIX);
-        let _ = write!(dn, "{id:016x}");
+        push_object_prefix(&mut dn, org, kind.container(), id);
         let sanitized = tail.bytes().filter(|b| is_teletex(*b));
         let mut kept = 0usize;
         let mut pending_spaces = 0usize;
@@ -101,13 +132,45 @@ impl LegacyDn {
         LegacyDn(dn.into_boxed_str())
     }
 
+    pub fn home_mdb(org: &OrgDn, id: u64, domain: &str) -> Option<Self> {
+        if domain.is_empty()
+            || domain.len() > HOME_MDB_DOMAIN_MAX
+            || !domain.bytes().all(is_mailbox_domain)
+        {
+            return None;
+        }
+        let mut dn = String::with_capacity(
+            HOME_MDB_FIXED_LEN
+                .saturating_add(org.as_str().len())
+                .saturating_add(domain.len()),
+        );
+        push_object_prefix(&mut dn, org, SERVERS, id);
+        dn.push('@');
+        dn.push_str(domain);
+        dn.push_str(PRIVATE_MDB);
+        Some(LegacyDn(dn.into_boxed_str()))
+    }
+
     pub fn as_str(&self) -> &str {
         &self.0
+    }
+
+    pub fn into_boxed_str(self) -> Box<str> {
+        self.0
     }
 
     pub fn parse(&self) -> Option<ParsedDn<'_>> {
         parse_dn(self.0.as_bytes())
     }
+}
+
+fn push_object_prefix(dn: &mut String, org: &OrgDn, container: &str, id: u64) {
+    dn.push_str(ORG_PREFIX);
+    dn.push_str(org.as_str());
+    dn.push_str(ADMIN_GROUP);
+    dn.push_str(container);
+    dn.push_str(OBJECT_PREFIX);
+    let _ = write!(dn, "{id:016x}");
 }
 
 pub fn parse_dn(dn: &[u8]) -> Option<ParsedDn<'_>> {

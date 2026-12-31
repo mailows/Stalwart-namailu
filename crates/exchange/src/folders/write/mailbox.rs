@@ -1,7 +1,7 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
- * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
+ * SPDX-License-Identifier: AGPL-3.0-only
  */
 
 use super::{
@@ -19,18 +19,15 @@ use crate::{
     },
 };
 use common::{
-    MessageStoreCache, Server,
-    auth::AccessToken,
-    config::mailstore::email::InvalidMailboxName,
-    sharing::EffectiveAcl,
-    storage::{create_lock::CreateLock, index::ObjectIndexBuilder},
+    MessageStoreCache, Server, auth::AccessToken, config::mailstore::email::InvalidMailboxName,
+    sharing::EffectiveAcl, storage::index::ObjectIndexBuilder,
 };
 use email::{
     cache::{MessageCacheFetch, mailbox::MailboxCacheAccess},
     mailbox::{
         Mailbox,
         destroy::{MailboxDestroy, MailboxDestroyError},
-        manage::MailboxFnc,
+        index::FoldedName,
     },
 };
 use registry::schema::enums::StorageQuota;
@@ -62,12 +59,14 @@ enum ReservedNames {
     Allow,
 }
 
-pub(super) async fn notes(
+pub(super) async fn role_mailbox(
     server: &Server,
     access_token: &AccessToken,
     account_id: u32,
+    folder: SpecialFolder,
+    role: SpecialUse,
 ) -> trc::Result<Result<FolderRef, FolderWriteError>> {
-    if let Some(first) = first_memos(server, account_id).await? {
+    if let Some(first) = first_with_role(server, account_id, role).await? {
         return Ok(Ok(WritableFolder::Mailbox.folder_ref(first)));
     }
     let result = create(
@@ -75,22 +74,22 @@ pub(super) async fn notes(
         access_token,
         account_id,
         None,
-        &special_name(SpecialFolder::Notes),
-        MailboxContent::Role(SpecialUse::Memos),
+        &special_name(folder),
+        MailboxContent::Role(role),
         None,
     )
     .await?;
     let created = match finish(server, account_id, result) {
         Ok(written) => written.folder,
         Err(err @ FolderWriteError::AlreadyExists(_)) => {
-            let holder = first_memos(server, account_id)
+            let holder = first_with_role(server, account_id, role)
                 .await?
                 .map(|first| WritableFolder::Mailbox.folder_ref(first));
             return Ok(holder.ok_or(err));
         }
         Err(err) => return Ok(Err(err)),
     };
-    match first_memos(server, account_id).await? {
+    match first_with_role(server, account_id, role).await? {
         Some(first) if first != created.id => {
             if server
                 .mailbox_destroy(account_id, created.id, access_token, false, None)
@@ -145,7 +144,7 @@ pub(super) async fn sync_issues(
     }))
 }
 
-async fn special_mailbox(
+pub(super) async fn special_mailbox(
     server: &Server,
     access_token: &AccessToken,
     account_id: u32,
@@ -192,7 +191,7 @@ async fn special_mailbox(
                             .into_err()
                             .account_id(account_id)
                             .document_id(created)
-                            .details("MAPI logon kept a duplicate Sync Issues mailbox")
+                            .details("Kept a duplicate special mailbox")
                             .caused_by(trc::location!())
                     );
                 }
@@ -228,7 +227,11 @@ async fn first_named(
         .min())
 }
 
-async fn first_memos(server: &Server, account_id: u32) -> trc::Result<Option<u32>> {
+async fn first_with_role(
+    server: &Server,
+    account_id: u32,
+    role: SpecialUse,
+) -> trc::Result<Option<u32>> {
     Ok(server
         .get_cached_messages(account_id)
         .await
@@ -236,17 +239,32 @@ async fn first_memos(server: &Server, account_id: u32) -> trc::Result<Option<u32
         .mailboxes
         .items
         .iter()
-        .filter(|mailbox| mailbox.role == SpecialUse::Memos)
+        .filter(|mailbox| mailbox.role == role)
         .map(|mailbox| mailbox.document_id)
         .min())
 }
 
-async fn lock_names(server: &Server, account_id: u32) -> trc::Result<Option<CreateLock>> {
-    match server.lock_mailbox_names(account_id).await {
-        Ok(lock) => Ok(Some(lock)),
-        Err(err) if err.matches(EventType::Limit(LimitEvent::ConcurrentRequest)) => Ok(None),
-        Err(err) => Err(err.caused_by(trc::location!())),
-    }
+async fn current_conflict(
+    server: &Server,
+    account_id: u32,
+    document_id: Option<u32>,
+    parent: Option<u32>,
+    name: &str,
+    reserved: ReservedNames,
+) -> FolderWriteResult {
+    let cache = server
+        .get_current_messages(account_id)
+        .await
+        .caused_by(trc::location!())?;
+    Ok(Err(assert_unique_name(
+        &cache,
+        document_id,
+        parent,
+        name,
+        reserved,
+    )
+    .err()
+    .unwrap_or(FolderWriteError::Conflict)))
 }
 
 pub(super) async fn create(
@@ -258,34 +276,8 @@ pub(super) async fn create(
     content: MailboxContent,
     client_key: Option<u32>,
 ) -> FolderWriteResult {
-    let Some(lock) = lock_names(server, account_id).await? else {
-        return Ok(Err(FolderWriteError::Conflict));
-    };
-    let result = create_locked(
-        server,
-        access_token,
-        account_id,
-        parent,
-        name,
-        content,
-        client_key,
-    )
-    .await;
-    server.unlock_mailbox_names(lock).await;
-    result
-}
-
-async fn create_locked(
-    server: &Server,
-    access_token: &AccessToken,
-    account_id: u32,
-    parent: Option<u32>,
-    name: &str,
-    content: MailboxContent,
-    client_key: Option<u32>,
-) -> FolderWriteResult {
     let cache = server
-        .get_current_messages(account_id)
+        .get_cached_messages(account_id)
         .await
         .caused_by(trc::location!())?;
     if let MailboxContent::Role(role) = content
@@ -399,14 +391,20 @@ async fn create_locked(
         PendingId::Slot(slot),
         client_key,
     );
-    commit(
+    match commit(
         server,
         account_id,
         WritableFolder::Mailbox,
         batch,
         |assigned_ids| assigned_ids.slot(slot),
     )
-    .await
+    .await?
+    {
+        Err(FolderWriteError::Conflict) => {
+            current_conflict(server, account_id, None, parent, name, reserved).await
+        }
+        result => Ok(result),
+    }
 }
 
 pub(super) async fn update(
@@ -463,34 +461,8 @@ pub(super) async fn update(
         return unchanged;
     }
 
-    let Some(lock) = lock_names(server, account_id).await? else {
-        return Ok(Err(FolderWriteError::Conflict));
-    };
-    let result = update_locked(
-        server,
-        access_token,
-        account_id,
-        document_id,
-        current,
-        changes,
-    )
-    .await;
-    server.unlock_mailbox_names(lock).await;
-    result
-}
-
-async fn update_locked(
-    server: &Server,
-    access_token: &AccessToken,
-    account_id: u32,
-    document_id: u32,
-    current: Archive<Mailbox>,
-    changes: Mailbox,
-) -> FolderWriteResult {
-    let is_shared = access_token.is_shared(account_id);
-    let parent_changed = changes.parent_id != current.inner.parent_id;
     let cache = server
-        .get_current_messages(account_id)
+        .get_cached_messages(account_id)
         .await
         .caused_by(trc::location!())?;
     let parent = changes.parent_id.checked_sub(1);
@@ -527,6 +499,7 @@ async fn update_locked(
             .with_document(parent_id)
             .assert_value(MailboxField::Archive, AssertValue::Some);
     }
+    let name = changes.name.clone();
     batch
         .with_document(document_id)
         .custom(
@@ -535,10 +508,24 @@ async fn update_locked(
                 .with_current(current),
         )
         .caused_by(trc::location!())?;
-    commit(server, account_id, WritableFolder::Mailbox, batch, |_| {
+    match commit(server, account_id, WritableFolder::Mailbox, batch, |_| {
         document_id
     })
-    .await
+    .await?
+    {
+        Err(FolderWriteError::Conflict) => {
+            current_conflict(
+                server,
+                account_id,
+                Some(document_id),
+                parent,
+                &name,
+                ReservedNames::Refuse,
+            )
+            .await
+        }
+        result => Ok(result),
+    }
 }
 
 pub(super) async fn destroy(
@@ -707,12 +694,8 @@ fn assert_unique_name(
     name: &str,
     reserved: ReservedNames,
 ) -> Result<(), FolderWriteError> {
-    let same_name = |other: &str| {
-        other
-            .chars()
-            .flat_map(char::to_lowercase)
-            .eq(name.chars().flat_map(char::to_lowercase))
-    };
+    let folded = FoldedName::new(name);
+    let same_name = |other: &str| folded.matches(other);
     let mut renames_itself = false;
     for mailbox in cache
         .mailboxes

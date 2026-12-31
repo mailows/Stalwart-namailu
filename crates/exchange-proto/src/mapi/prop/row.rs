@@ -1,7 +1,7 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
- * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
+ * SPDX-License-Identifier: AGPL-3.0-only
  */
 
 use std::num::NonZeroU16;
@@ -223,7 +223,7 @@ pub struct RowWriter<'r> {
     next: usize,
     flagged: bool,
     row_start: usize,
-    cells: SmallVec<[usize; 32]>,
+    cells: SmallVec<usize, 32>,
     options: RowOptions,
 }
 

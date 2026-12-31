@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
  * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
  */
@@ -17,6 +17,7 @@ use types::metadata::XmlError;
 
 pub mod header;
 pub mod property;
+pub(crate) mod requested;
 pub mod tokenizer;
 pub mod value;
 
@@ -26,6 +27,8 @@ pub enum Error {
     UnexpectedToken(Box<UnexpectedToken>),
     Filter(FilterError),
     Value(XmlError),
+    InheritedTooLarge,
+    TooManyProperties,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -236,6 +239,13 @@ impl Display for Error {
             }
             Error::Filter(FilterError::TooComplex(_)) => write!(f, "Filter is too complex"),
             Error::Value(err) => write!(f, "Invalid property value: {err}"),
+            Error::InheritedTooLarge => {
+                write!(
+                    f,
+                    "Namespaces or languages are repeated by too many elements"
+                )
+            }
+            Error::TooManyProperties => write!(f, "Too many properties requested"),
         }
     }
 }

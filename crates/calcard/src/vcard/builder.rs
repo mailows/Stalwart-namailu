@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
  * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
  */
@@ -22,11 +22,6 @@ impl VCardEntry {
 
     pub fn with_params(mut self, params: Vec<VCardParameter>) -> Self {
         self.params = params;
-        self
-    }
-
-    pub fn with_group(mut self, group: Option<String>) -> Self {
-        self.group = group;
         self
     }
 
@@ -87,13 +82,6 @@ impl VCardParameter {
     pub fn pref(value: impl Into<VCardParameterValue>) -> Self {
         VCardParameter {
             name: VCardParameterName::Pref,
-            value: value.into(),
-        }
-    }
-
-    pub fn altid(value: impl Into<VCardParameterValue>) -> Self {
-        VCardParameter {
-            name: VCardParameterName::Altid,
             value: value.into(),
         }
     }
@@ -252,7 +240,7 @@ impl VCardParameter {
         }
     }
 
-    pub fn jscomps(value: impl Into<VCardParameterValue>) -> Self {
+    pub(crate) fn jscomps(value: impl Into<VCardParameterValue>) -> Self {
         VCardParameter {
             name: VCardParameterName::Jscomps,
             value: value.into(),

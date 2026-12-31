@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
  * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
  */
@@ -127,6 +127,12 @@ impl EntryBudget {
 impl Display for EntryLimitExceeded {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "Report has more than {} entries.", self.0)
+    }
+}
+
+impl From<EntryLimitExceeded> for ReportError {
+    fn from(err: EntryLimitExceeded) -> Self {
+        ReportError::Parse(err.to_string())
     }
 }
 

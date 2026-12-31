@@ -1,19 +1,26 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
- * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
+ * SPDX-License-Identifier: AGPL-3.0-only
  */
 
 use super::{
-    MAX_EMBED_DEPTH, attach_row::merge_attachment_properties, fill_conversation_index,
-    object_row::merge_properties, recipient_order::merge_recipient_order, save::meeting_message,
+    MAX_EMBED_DEPTH,
+    attach_row::merge_attachment_properties,
+    event_files::{FileData, push_event_files},
+    fill_conversation_index,
+    object_row::merge_message_properties,
+    recipient_order::merge_recipient_order,
+    save::meeting_message,
 };
 use crate::{
+    folders::event_rights::ShareeEventRights,
+    groupware_write::event_send_state,
     identity::org_dn,
     mail::fetch_raw_message,
     mapi::{
         emsmdb::{
-            cache::MessageKey,
+            cache::{CachedMessage, MessageKey},
             execute::{MailboxView, RopContext, RopError},
             staged::RowBaseline,
             state::MessageObject,
@@ -37,8 +44,11 @@ use exchange_proto::{
     convert::{
         ConvertError, Receiver, ReceiverScope, clear_received_representing,
         context::{BodyPreference, ConvertOptions, NoDirectory, StoreIds, TnefPolicy},
-        ical::{event_to_message, set_meeting_state, task_to_message},
-        mime::mime_to_message,
+        ical::{
+            EventParts, SendState, event_parts_to_message, set_meeting_state,
+            set_occurrence_answers, task_to_message,
+        },
+        mime::{mime_to_message, received_to_message},
         model::{AttachData, MessageContent},
         set_received_representing, set_receiver,
         vcard::{contact_to_message, is_contact_group},
@@ -52,8 +62,7 @@ use exchange_proto::{
 use groupware::cache::GroupwareCache;
 use groupware::{
     calendar::{
-        CalendarEvent, CalendarEventContent,
-        privacy::{EventPrivacy, ICalendarPrivacy},
+        CalendarEvent, CalendarEventContent, event::view::SharedEvent, identity::EventOwnership,
     },
     contact::{ContactCard, ContactCardContent},
 };
@@ -73,7 +82,7 @@ pub const MAX_DECODED: u32 = 64 * 1024 * 1024;
 const OBJECT_VERSION: u64 = 1 << 63;
 const SHAREE_VIEW_VERSION: u64 = 1 << 62;
 const ROW_HASH_MASK: u32 = 0x7FFF_FFFF;
-const DECODED_PER_SOURCE_BYTE: u64 = 2;
+pub(in crate::mapi::emsmdb) const DECODED_PER_SOURCE_BYTE: u64 = 2;
 const GROUPWARE_ITEM_SIZE: u32 = 16 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -89,7 +98,14 @@ pub struct LoadedContent {
     pub change: Option<u64>,
     pub row: RowBaseline,
     pub content: Arc<MessageContent>,
+    pub ownership: Option<EventOwnership>,
     pub client: Option<ClientVersion>,
+}
+
+pub struct VersionedMessage {
+    pub content: MessageContent,
+    pub change: u64,
+    pub ownership: Option<EventOwnership>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -143,7 +159,7 @@ impl RopContext<'_, '_> {
             return Ok(loaded.content.clone());
         }
         let id = message.id().ok_or(ErrorCode::NOT_FOUND)?;
-        let (key, origin, change, row, content, client) = if id.space == IdSpace::Fai {
+        let (key, origin, row, message, client) = if id.space == IdSpace::Fai {
             let (change, content, client) = self.load_fai(message, id.id).await?;
             (
                 MessageKey {
@@ -152,9 +168,12 @@ impl RopContext<'_, '_> {
                     version: change,
                 },
                 change,
-                None,
                 RowBaseline::Untracked,
-                Arc::new(content),
+                CachedMessage {
+                    content: Arc::new(content),
+                    change: None,
+                    ownership: None,
+                },
                 client,
             )
         } else {
@@ -210,38 +229,66 @@ impl RopContext<'_, '_> {
                     _ => version,
                 },
             };
-            let (content, change) = match self.cached_message(key) {
+            let needs_ownership = id.space == IdSpace::Event
+                && self
+                    .event_rights(message)
+                    .await?
+                    .is_some_and(ShareeEventRights::needs_ownership);
+            let cached = self
+                .cached_message(key)
+                .filter(|cached| !needs_ownership || cached.ownership.is_some());
+            if needs_ownership && cached.is_none() {
+                self.event_audience
+                    .identities()
+                    .await
+                    .caused_by(trc::location!())?;
+            }
+            let message = match cached {
                 Some(cached) if cacheable => cached,
                 cached => {
-                    let (mut content, change) = match cached {
-                        Some((content, change)) => (Arc::unwrap_or_clone(content), change),
+                    let (mut content, change, ownership) = match cached {
+                        Some(cached) => (
+                            Arc::unwrap_or_clone(cached.content),
+                            cached.change,
+                            cached.ownership,
+                        ),
                         None => {
-                            let (content, change) = self
+                            let loaded = self
                                 .load_versioned(message.mailbox_id, id, LoadDepth::Full)
                                 .await?;
-                            (content, id.space.groupware().map(|_| change))
+                            (
+                                loaded.content,
+                                id.space.groupware().map(|_| loaded.change),
+                                loaded.ownership,
+                            )
                         }
                     };
                     if let Some((_, row)) = archived {
-                        merge_properties(row.properties.iter(), &mut content.props);
+                        merge_message_properties(row.properties.iter(), &mut content.props);
                         merge_attachment_properties(row, &mut content);
                         merge_recipient_order(row, &mut content);
                     }
-                    let content = Arc::new(content);
+                    let loaded = CachedMessage {
+                        content: Arc::new(content),
+                        change,
+                        ownership,
+                    };
                     if cacheable {
-                        self.cache_message(key, (content.clone(), change), size);
+                        self.cache_message(key, loaded.clone(), size);
                     }
-                    (content, change)
+                    loaded
                 }
             };
-            (key, version, change, row, content, client)
+            (key, version, row, message, client)
         };
+        let content = message.content.clone();
         self.loaded = Some(LoadedContent {
             key,
             origin,
-            change,
+            change: message.change,
             row,
-            content: content.clone(),
+            content: message.content,
+            ownership: message.ownership,
             client,
         });
         Ok(content)
@@ -338,7 +385,7 @@ impl RopContext<'_, '_> {
     ) -> Result<MessageContent, RopError> {
         self.load_versioned(mailbox_id, id, depth)
             .await
-            .map(|(content, _)| content)
+            .map(|loaded| loaded.content)
     }
 
     pub async fn load_versioned(
@@ -346,12 +393,13 @@ impl RopContext<'_, '_> {
         mailbox_id: u32,
         id: MapiId,
         depth: LoadDepth,
-    ) -> Result<(MessageContent, u64), RopError> {
+    ) -> Result<VersionedMessage, RopError> {
         let server = self.request.server;
         let mailbox = self.mailbox(mailbox_id).await?;
         let guids = StoreGuids::new(mailbox.exchange.store_instance, mailbox_id);
         let org = org_dn().ok_or(ErrorCode::ERROR)?;
         let opts = convert_options(&org, guids);
+        let mut ownership = None;
         let (converted, change_id, modified) = match id.space {
             IdSpace::Email => {
                 let item = mailbox
@@ -365,7 +413,18 @@ impl RopContext<'_, '_> {
                 let parsed = MessageParser::new()
                     .parse(&raw)
                     .ok_or(ErrorCode::NOT_FOUND)?;
-                let mut converted = mime_to_message(&parsed, &NoDirectory, &opts);
+                let sent = mailbox
+                    .messages
+                    .as_ref()
+                    .and_then(|messages| messages.mailboxes.mailbox_by_role(&SpecialUse::Sent))
+                    .map(|mailbox| mailbox.document_id);
+                let received = item.keywords() & (1 << DRAFT) == 0
+                    && !sent.is_some_and(|sent| item.has_mailbox_id(sent));
+                let mut converted = if received {
+                    received_to_message(&parsed, &NoDirectory, &opts)
+                } else {
+                    mime_to_message(&parsed, &NoDirectory, &opts)
+                };
                 if let Ok(message) = &mut converted {
                     fill_conversation_index(&mut message.props, item);
                     clear_received_representing(&mut message.props);
@@ -374,14 +433,7 @@ impl RopContext<'_, '_> {
                         .all(FORWARDED_BY_HEADER)
                         .last()
                         .and_then(|header| str::from_utf8(header.raw_value()).ok());
-                    let sent = mailbox
-                        .messages
-                        .as_ref()
-                        .and_then(|messages| messages.mailboxes.mailbox_by_role(&SpecialUse::Sent))
-                        .map(|mailbox| mailbox.document_id);
-                    if item.keywords() & (1 << DRAFT) == 0
-                        && !sent.is_some_and(|sent| item.has_mailbox_id(sent))
-                    {
+                    if received {
                         let scope = if marker.is_some() {
                             ReceiverScope::ReceivedBy
                         } else {
@@ -440,7 +492,7 @@ impl RopContext<'_, '_> {
                 (converted, item.change_id(), None)
             }
             IdSpace::Event if self.types.contains(DataType::CalendarEvent) => {
-                let (content, change_id, archive) = load_field::<CalendarEventContent>(
+                let (content, change_id, archive) = load_field(
                     server,
                     mailbox_id,
                     Collection::CalendarEvent,
@@ -448,32 +500,46 @@ impl RopContext<'_, '_> {
                     CalendarEventField::Content.into(),
                 )
                 .await?;
+                let content = content
+                    .unarchive::<CalendarEventContent>()
+                    .caused_by(trc::location!())?;
                 let event = archive
                     .as_ref()
                     .map(|archive| archive.unarchive::<CalendarEvent>())
                     .transpose()
                     .caused_by(trc::location!())?;
                 let modified = event.map(|event| event.modified.to_native());
-                let content = if self.event_viewer(mailbox_id).is_owner() {
-                    content
-                } else {
-                    match content.data.event.privacy() {
-                        EventPrivacy::Public => {
-                            self.hide_attendees(mailbox_id, event, content).await?
-                        }
-                        EventPrivacy::Private => content.into_private_view(),
-                        EventPrivacy::Secret => return Err(RopError::Code(ErrorCode::NOT_FOUND)),
-                    }
+                let viewer = self.event_viewer(mailbox_id);
+                if !viewer.is_owner() {
+                    ownership = self.event_audience.loaded_identities().map(|identities| {
+                        identities.archived_event_ownership(&content.unfiltered().event)
+                    });
+                }
+                let shared = match event {
+                    Some(event) => SharedEvent::of(mailbox_id, event, content),
+                    None => SharedEvent::cached(mailbox_id, 0, &[], content),
                 };
-                let ical = &content.data.event;
-                let converted = if ical
+                let ical = &self
+                    .event_audience
+                    .view(shared.seen_by(viewer))
+                    .await?
+                    .ok_or(ErrorCode::NOT_FOUND)?
+                    .into_ical()?;
+                let mut converted = if ical
                     .components
                     .iter()
                     .any(|component| component.component_type == ICalendarComponentType::VTodo)
                 {
-                    task_to_message(ical, &opts)
+                    task_to_message(ical, &opts, self.cached_zone(mailbox_id).await?)
                 } else {
-                    let mut converted = event_to_message(ical, None, &NoDirectory, &opts);
+                    let mut converted = event_parts_to_message(
+                        ical,
+                        None,
+                        EventParts::ALL,
+                        event.map_or(SendState::Unrecorded, event_send_state),
+                        &NoDirectory,
+                        &opts,
+                    );
                     if let (Ok(message), LoadDepth::Full) = (&mut converted, depth)
                         && ical.components.iter().any(|component| {
                             component.property(&ICalendarProperty::Organizer).is_some()
@@ -484,13 +550,21 @@ impl RopContext<'_, '_> {
                             .await
                             .caused_by(trc::location!())?;
                         set_meeting_state(&mut message.props, ical, account_info.addresses());
+                        set_occurrence_answers(message, ical, account_info.addresses());
                     }
                     converted
                 };
+                if let Ok(message) = &mut converted {
+                    let data = match depth {
+                        LoadDepth::Full => FileData::Included,
+                        LoadDepth::Envelope => FileData::Omitted,
+                    };
+                    push_event_files(message, ical, data);
+                }
                 (converted, change_id, modified)
             }
             IdSpace::Contact if self.types.contains(DataType::ContactCard) => {
-                let (content, change_id, archive) = load_field::<ContactCardContent>(
+                let (content, change_id, archive) = load_field(
                     server,
                     mailbox_id,
                     Collection::ContactCard,
@@ -498,6 +572,9 @@ impl RopContext<'_, '_> {
                     ContactField::Content.into(),
                 )
                 .await?;
+                let content = content
+                    .deserialize::<ContactCardContent>()
+                    .caused_by(trc::location!())?;
                 let modified = archive
                     .as_ref()
                     .map(|archive| {
@@ -522,7 +599,11 @@ impl RopContext<'_, '_> {
                 if let Some(modified) = modified {
                     default_modified(&mut content, modified);
                 }
-                (content, change_id)
+                VersionedMessage {
+                    content,
+                    change: change_id,
+                    ownership,
+                }
             })
             .map_err(|err| RopError::Code(convert_error(err)))
     }
@@ -541,18 +622,13 @@ pub(super) fn convert_options(org_dn: &OrgDn, guids: StoreGuids) -> ConvertOptio
     }
 }
 
-pub(super) async fn load_field<T>(
+async fn load_field(
     server: &Server,
     account_id: u32,
     collection: Collection,
     document_id: u32,
     field: types::field::Field,
-) -> Result<(T, u64, Option<Archive<ArchiveBytes>>), RopError>
-where
-    T: rkyv::Archive,
-    T::Archived: for<'a> rkyv::bytecheck::CheckBytes<rkyv::api::high::HighValidator<'a, rkyv::rancor::Error>>
-        + rkyv::Deserialize<T, rkyv::api::high::HighDeserializer<rkyv::rancor::Error>>,
-{
+) -> Result<(Archive<ArchiveBytes>, u64, Option<Archive<ArchiveBytes>>), RopError> {
     let (archive, content) = server
         .archive_and_field(account_id, collection, document_id, field)
         .await
@@ -561,14 +637,7 @@ where
         Some(ArchiveVersion::Versioned { change_id, .. }) => change_id,
         _ => 0,
     };
-    Ok((
-        content
-            .ok_or(ErrorCode::NOT_FOUND)?
-            .deserialize::<T>()
-            .caused_by(trc::location!())?,
-        change_id,
-        archive,
-    ))
+    Ok((content.ok_or(ErrorCode::NOT_FOUND)?, change_id, archive))
 }
 
 fn default_modified(content: &mut MessageContent, modified: i64) {

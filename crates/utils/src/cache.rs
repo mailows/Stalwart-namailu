@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
  * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
  */
@@ -379,6 +379,10 @@ impl TtlClock {
     #[inline(always)]
     pub fn is_live(&self, expires: u32) -> bool {
         expires > self.now()
+    }
+
+    pub fn instant(&self, expires: u32) -> Option<Instant> {
+        self.0.checked_add(Duration::from_secs(u64::from(expires)))
     }
 
     #[inline(always)]

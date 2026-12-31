@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
  * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
  */
@@ -13,7 +13,7 @@ use crate::{
             ReportItem, ReportScheduler, ReportWindow, read_dmarc_records, report_size_limit,
         },
         index::InternalReportIndex,
-        send::MtaReportSend,
+        send::{MtaReportSend, ReportType},
     },
 };
 use common::{
@@ -51,6 +51,8 @@ use store::{
 use trc::{AddContext, OutgoingReportEvent};
 use utils::DomainPart;
 
+const MAX_REPORT_URIS: usize = 5;
+
 impl<T: SessionStream> Session<T> {
     #[allow(clippy::too_many_arguments)]
     pub async fn send_dmarc_report(
@@ -87,6 +89,9 @@ impl<T: SessionStream> Session<T> {
                 dmarc_output.failure_report(),
             )
         {
+            let ruf = dmarc_record.ruf();
+            let ruf = ruf.get(..MAX_REPORT_URIS).unwrap_or(ruf);
+
             // Verify that any external reporting addresses are authorized
             let rcpts = match self
                 .server
@@ -98,7 +103,7 @@ impl<T: SessionStream> Session<T> {
                     self.server
                         .inner
                         .cache
-                        .build_auth_parameters((dmarc_output.domain(), dmarc_record.ruf())),
+                        .build_auth_parameters((dmarc_output.domain(), ruf)),
                 )
                 .await
             {
@@ -114,12 +119,11 @@ impl<T: SessionStream> Session<T> {
 
                         new_rcpts
                     } else {
-                        if !dmarc_record.ruf().is_empty() {
+                        if !ruf.is_empty() {
                             trc::event!(
                                 OutgoingReport(OutgoingReportEvent::UnauthorizedReportingAddress),
                                 SpanId = self.data.session_id,
-                                Url = dmarc_record
-                                    .ruf()
+                                Url = ruf
                                     .iter()
                                     .map(|u| trc::Value::String(u.uri().to_compact_string()))
                                     .collect::<Vec<_>>(),
@@ -132,8 +136,7 @@ impl<T: SessionStream> Session<T> {
                     trc::event!(
                         OutgoingReport(OutgoingReportEvent::ReportingAddressValidationError),
                         SpanId = self.data.session_id,
-                        Url = dmarc_record
-                            .ruf()
+                        Url = ruf
                             .iter()
                             .map(|u| trc::Value::String(u.uri().to_compact_string()))
                             .collect::<Vec<_>>(),
@@ -294,7 +297,7 @@ impl<T: SessionStream> Session<T> {
                                 rcpts.into_iter(),
                                 report,
                                 &config.sign,
-                                true,
+                                ReportType::Failure,
                                 self.data.session_id,
                             )
                             .await;
@@ -491,10 +494,14 @@ impl DmarcMessage {
             .resolvers
             .dns
             .authorized_report_addresses(
-                server
-                    .inner
-                    .cache
-                    .build_auth_parameters((report.domain.as_str(), report.rua.as_slice())),
+                server.inner.cache.build_auth_parameters((
+                    report.domain.as_str(),
+                    report
+                        .rua
+                        .as_slice()
+                        .get(..MAX_REPORT_URIS)
+                        .unwrap_or(report.rua.as_slice()),
+                )),
             )
             .await
         {
@@ -596,7 +603,7 @@ impl DmarcMessage {
                 self.rcpts.iter(),
                 self.message,
                 &server.core.smtp.report.dmarc_aggregate.sign,
-                false,
+                ReportType::DmarcAggregate,
                 span_id,
             )
             .await;
@@ -648,6 +655,7 @@ pub(crate) fn dmarc_report_descriptor(
                 .dmarc_record
                 .rua()
                 .iter()
+                .take(MAX_REPORT_URIS)
                 .map(|u| u.uri.clone())
                 .collect(),
         ),

@@ -1,7 +1,7 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
- * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
+ * SPDX-License-Identifier: AGPL-3.0-only
  */
 
 use super::{
@@ -18,20 +18,24 @@ pub use crate::store::object::RowBaseline;
 use crate::{mapi::ids::MapiId, session::ExchangeSessionSlot, store::object::ConflictState};
 use common::{
     Server,
+    cache::exchange::ItemKey,
     network::memory::{MemoryClass, MemoryReservation},
 };
 use exchange_proto::{
     convert::{
         RECEIVED_REPRESENTING_IDS,
         model::{AttachData, Attachment, MessageContent, PropBag as ContentBag},
+        tags::message_flags,
     },
+    ics::flags::ImportFlags,
+    ids::Gid,
     mapi::{
         ErrorCode,
-        prop::{OwnedPropValue, PropId, PropKey, PropKeyRef, PropTag, tags},
+        prop::{OwnedPropValue, PropId, PropKey, PropKeyRef, PropTag, PropType, tags},
     },
 };
 use smallvec::SmallVec;
-use std::{sync::Arc, time::Duration};
+use std::{mem, sync::Arc, time::Duration};
 
 const STAGED_TTL: Duration = Duration::from_secs(15 * 60);
 const VALUE_OVERHEAD: u64 = 16;
@@ -70,7 +74,7 @@ pub struct StagedMessage {
     pub base: Option<MapiId>,
     pub associated: bool,
     pub next_attachment: u32,
-    pub unsaved: SmallVec<[u32; 4]>,
+    pub unsaved: SmallVec<u32, 4>,
     pub unsaved_embedded: UnsavedEmbedded,
     pub touched: Touched,
     pub flags_touched: TouchedFlags,
@@ -79,16 +83,19 @@ pub struct StagedMessage {
     pub origin: Option<u64>,
     pub change: Option<u64>,
     pub row: RowBaseline,
-    pub failed: SmallVec<[FailedCommit; 1]>,
+    pub failed: SmallVec<FailedCommit, 1>,
     pub import: Option<Box<MessageImport>>,
+    pub acknowledged: Option<ConflictState>,
 }
 
 pub struct MessageImport {
     pub collector: u32,
     pub version: ConflictState,
-    pub item: Option<u32>,
+    pub source: Gid,
+    pub item: Option<ItemKey>,
     pub resolution: ImportResolution,
     pub stored_change: Option<u64>,
+    pub flags: ImportFlags,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -210,7 +217,8 @@ pub enum EmbeddedDiscard<'p> {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Touched {
-    Keys(SmallVec<[PropKey; INLINE_TOUCHED_KEYS]>),
+    Keys(SmallVec<PropKey, INLINE_TOUCHED_KEYS>),
+    Recipients(SmallVec<PropKey, INLINE_TOUCHED_KEYS>),
     Structure,
 }
 
@@ -239,6 +247,7 @@ impl StagedMessage {
             row: RowBaseline::Untracked,
             failed: SmallVec::new(),
             import: None,
+            acknowledged: None,
         }
     }
 
@@ -249,7 +258,7 @@ impl StagedMessage {
             self.categories_touched = true;
         } else {
             self.representing_touched.insert(key);
-            if let Touched::Keys(keys) = &mut self.touched
+            if let Touched::Keys(keys) | Touched::Recipients(keys) = &mut self.touched
                 && !keys.iter().any(|touched| touched.as_ref() == key)
             {
                 if keys.len() < MAX_TOUCHED_KEYS {
@@ -262,9 +271,45 @@ impl StagedMessage {
         Arc::make_mut(&mut self.content)
     }
 
+    pub fn settle_read(&mut self) {
+        if self.flags_touched.contains(tags::MESSAGE_FLAGS)
+            || !self.flags_touched.contains(tags::READ)
+        {
+            return;
+        }
+        let props = &self.content.props;
+        if let Some(OwnedPropValue::Bool(read)) =
+            props.get(PropKeyRef::Tag(tags::READ.id()), PropType::Bool)
+            && let Some(OwnedPropValue::I32(flags)) =
+                props.get(PropKeyRef::Tag(tags::MESSAGE_FLAGS.id()), PropType::I32)
+        {
+            let settled = if *read {
+                flags | message_flags::READ
+            } else {
+                flags & !message_flags::READ
+            };
+            if settled != *flags {
+                Arc::make_mut(&mut self.content).props.set(
+                    PropKey::tag(tags::MESSAGE_FLAGS.id()),
+                    OwnedPropValue::I32(settled),
+                );
+            }
+        }
+    }
+
     pub fn edit_structure(&mut self) -> &mut MessageContent {
         self.touched = Touched::Structure;
         Arc::make_mut(&mut self.content)
+    }
+
+    pub fn edit_recipients_at(&mut self, path: &[u32]) -> Result<&mut Vec<ContentBag>, ErrorCode> {
+        if !path.is_empty() {
+            return Ok(&mut self.edit_at(path)?.recipients);
+        }
+        if let Touched::Keys(keys) = &mut self.touched {
+            self.touched = Touched::Recipients(mem::take(keys));
+        }
+        Ok(&mut Arc::make_mut(&mut self.content).recipients)
     }
 
     pub fn content_at(&self, path: &[u32]) -> Result<&MessageContent, ErrorCode> {
@@ -338,6 +383,7 @@ impl StagedMessage {
         self.categories_touched = false;
         self.representing_touched = TouchedRepresenting::default();
         self.import = None;
+        self.acknowledged = None;
     }
 }
 
@@ -488,7 +534,7 @@ impl StagedContent {
         if self.objects.is_empty() {
             return;
         }
-        let mut held: SmallVec<[u32; INLINE_HELD]> = state.held_staged().collect();
+        let mut held: SmallVec<u32, INLINE_HELD> = state.held_staged().collect();
         held.sort_unstable();
         let mut released = 0u64;
         self.objects.retain(|entry| {

@@ -1,17 +1,15 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
- * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
+ * SPDX-License-Identifier: AGPL-3.0-only
  */
 
 pub(crate) mod json;
 pub mod pox;
 pub mod soap;
 
-use crate::{
-    access::restrict_data_types, cache::ExchangeCacheFetch, identity, mapi::http::endpoint_path,
-};
-use common::{Server, auth::AccessToken};
+use crate::{cache::ExchangeCacheFetch, identity, mapi::http::endpoint_path};
+use common::{Server, auth::AccessToken, network::autoconfig::EWS_PATH};
 use exchange_proto::{
     common::{Braces, HexCase},
     mapi::http::Endpoint,
@@ -19,7 +17,6 @@ use exchange_proto::{
 use types::type_state::DataType;
 use utils::map::bitmap::Bitmap;
 
-const EWS_PATH: &str = "/EWS/Exchange.asmx";
 const EAS_PATH: &str = "/Microsoft-Server-ActiveSync";
 const MAILBOX_ID_QUERY: &str = "/?MailboxId=";
 const GUID_TEXT_LEN: usize = 36;
@@ -124,7 +121,7 @@ impl Mailbox {
 
 pub(crate) fn has_data_access(access_token: &AccessToken) -> bool {
     let mut types = Bitmap::all();
-    restrict_data_types(access_token, &mut types);
+    access_token.restrict_data_types(&mut types);
     types.contains_any(EWS_DATA_TYPES.into_iter())
 }
 

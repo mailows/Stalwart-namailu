@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
  * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
  */
@@ -386,7 +386,7 @@ pub fn parse_filters(
                                 )
                                 .into());
                             }
-                            let flag = Flag::parse_imap(ArgumentBytes::from_slice(&param[7..]))?;
+                            let flag = Flag::parse_imap(ArgumentBytes::from(&param[7..]))?;
                             let mod_seq_entry = match tokens.next() {
                                 Some(Token::Argument(value)) if value.eq_ignore_ascii_case(b"all") => {
                                     ModSeqEntry::All(flag)

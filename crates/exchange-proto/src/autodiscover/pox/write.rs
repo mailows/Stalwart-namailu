@@ -1,13 +1,13 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
- * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
+ * SPDX-License-Identifier: AGPL-3.0-only
  */
 
 use super::PoxErrorCode;
 use super::model::{
-    AltMailboxTarget, AlternativeMailbox, ExchangeProtocol, MailProtocol, MailboxAccess,
-    OutlookRedirect, OutlookResponse, RpcBlocks, UrlPair, WebBlock, WebBlocks,
+    ExchangeProtocol, MailProtocol, MailboxAccess, OutlookRedirect, OutlookResponse, RpcBlocks,
+    UrlPair, WebBlock, WebBlocks,
 };
 use crate::{
     common::{Braces, HexCase, UtcSeconds},
@@ -122,9 +122,6 @@ pub fn write_outlook_response(out: &mut Vec<u8>, resp: &OutlookResponse<'_>) {
         if let Some(mail) = mail {
             write_mail(&mut w, kind, mail);
         }
-    }
-    for mailbox in &account.alternative_mailboxes {
-        write_alternative_mailbox(&mut w, mailbox);
     }
     if let Some(smtp) = &account.public_folder_smtp {
         open(&mut w, "PublicFolderInformation");
@@ -304,19 +301,4 @@ fn write_exchange(w: &mut XmlWriter<'_>, kind: &str, proto: &ExchangeProtocol<'_
     );
     line_opt(w, "CertPrincipalName", proto.cert_principal_name.as_ref());
     close(w, "Protocol");
-}
-
-fn write_alternative_mailbox(w: &mut XmlWriter<'_>, mailbox: &AlternativeMailbox<'_>) {
-    open(w, "AlternativeMailbox");
-    line(w, "Type", mailbox.kind.as_str());
-    line(w, "DisplayName", &mailbox.display_name);
-    match &mailbox.target {
-        AltMailboxTarget::Smtp(smtp) => line(w, "SmtpAddress", smtp),
-        AltMailboxTarget::LegacyDn { legacy_dn, server } => {
-            line(w, "LegacyDN", legacy_dn);
-            line(w, "Server", server);
-        }
-    }
-    line_opt(w, "OwnerSmtpAddress", mailbox.owner_smtp_address.as_ref());
-    close(w, "AlternativeMailbox");
 }

@@ -1,12 +1,15 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
  * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
  */
 
-use crate::{Email, SpamFilterContext, analysis::eq_lowercase_str};
+use crate::{
+    Email, SpamFilterContext,
+    analysis::{RepeatedLookup, eq_lowercase_str},
+};
 use common::Server;
-use mail_parser::{HeaderName, Host};
+use mail_parser::{HeaderName, Host, Protocol};
 use smtp_proto::MAIL_SMTPUTF8;
 use std::future::Future;
 
@@ -22,9 +25,11 @@ impl SpamFilterAnalyzeReceived for Server {
         let mut rcvd_count = 0;
         let mut rcvd_from_ip = 0;
         let mut tls_count = 0;
+        let mut rcvd_via_auth = ctx.input.authenticated_as.is_some();
 
         let is_smtputf8 = (ctx.input.env_from_flags & MAIL_SMTPUTF8) != 0;
-        let has_recipients = ctx.output.all_recipients().next().is_some();
+        let mut check_delivered_for = ctx.output.all_recipients().next().is_some();
+        let mut recipients = RepeatedLookup::new();
 
         for header in ctx.input.message.headers() {
             if header.name() == HeaderName::Received {
@@ -52,15 +57,16 @@ impl SpamFilterAnalyzeReceived for Server {
                         ctx.result.add_tag("FORGED_RCVD_TRAIL");
                     }
 
-                    if has_recipients
+                    if check_delivered_for
                         && let Some(delivered_for) = received.for_().map(Email::new)
-                        && ctx
-                            .output
-                            .all_recipients()
-                            .any(|r| r.email == delivered_for)
+                        && recipients.contains(
+                            ctx.output.all_recipients().map(|rcpt| &rcpt.email),
+                            &delivered_for,
+                        )
                     {
                         // Recipient appears on Received trail
                         ctx.result.add_tag("PREVIOUSLY_DELIVERED");
+                        check_delivered_for = false;
                     }
 
                     if matches!(received.from(), Some(Host::IpAddr(_))) {
@@ -71,6 +77,22 @@ impl SpamFilterAnalyzeReceived for Server {
                     if received.tls_version().is_some() {
                         // Received with TLS
                         tls_count += 1;
+                    }
+
+                    if matches!(
+                        received.with(),
+                        Some(
+                            Protocol::ESMTPA
+                                | Protocol::ESMTPSA
+                                | Protocol::LMTPA
+                                | Protocol::LMTPSA
+                                | Protocol::UTF8SMTPA
+                                | Protocol::UTF8SMTPSA
+                                | Protocol::UTF8LMTPA
+                                | Protocol::UTF8LMTPSA
+                        )
+                    ) {
+                        rcvd_via_auth = true;
                     }
                 } else {
                     // Received header is not RFC 5322 compliant
@@ -87,7 +109,7 @@ impl SpamFilterAnalyzeReceived for Server {
         }
 
         // Received from an authenticated user
-        if ctx.input.authenticated_as.is_some() {
+        if rcvd_via_auth {
             ctx.result.add_tag("RCVD_VIA_SMTP_AUTH");
         }
 

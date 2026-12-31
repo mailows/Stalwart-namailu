@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
  * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
  */
@@ -18,7 +18,7 @@ use jmap_proto::{
     request::reference::MaybeIdReference,
 };
 use registry::schema::enums::Permission;
-use std::future::Future;
+use std::{cmp, future::Future};
 use trc::AddContext;
 use types::{blob::BlobClass, id::Id};
 
@@ -121,7 +121,7 @@ impl BlobUpload for Server {
                                 bytes
                             } else {
                                 bytes
-                                    .get(offset..std::cmp::min(length, bytes.len()))
+                                    .get(offset..cmp::min(length, bytes.len()))
                                     .unwrap_or_default()
                                     .to_vec()
                             }

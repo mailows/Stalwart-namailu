@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
  * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
  */
@@ -16,8 +16,11 @@ use email::{message::metadata::MetadataStructure, sieve::SieveScript};
 use groupware::{
     calendar::{
         CalendarEvent, CalendarEventContent, EVENT_HAS_ALARMS,
-        alarm::AlarmTarget,
-        schedule::{AlarmTasks, EventAlarmScheduler, EventAlarmUsers},
+        alarm::{
+            AlarmTarget,
+            planner::{AlarmTasks, EventAlarmPlanner},
+            schedule::EventAlarmUsers,
+        },
     },
     file::FileNode,
 };
@@ -32,7 +35,7 @@ use registry::{
     types::{EnumImpl, id::ObjectId},
 };
 // SPDX-SnippetBegin
-// SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+// SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
 // SPDX-License-Identifier: LicenseRef-SEL
 #[cfg(feature = "enterprise")]
 use registry::schema::structs::ArchivedItem;
@@ -106,11 +109,12 @@ async fn destroy_account(server: &Server, task: &TaskDestroyAccount) -> trc::Res
     }
 
     server
-        .remove_grantee_references(account_id, task.member_group_ids.as_slice())
+        .remove_grantee_references(task)
         .await
         .caused_by(trc::location!())?;
 
     destroy_calendar_alarms(server, account_id).await?;
+    scheduling::registry::purge_account(server, account_id).await?;
 
     // Destroy public keys, masked emails and OAuth grants
     for object in [
@@ -184,7 +188,7 @@ async fn destroy_account(server: &Server, task: &TaskDestroyAccount) -> trc::Res
 
     // Remove archived items
     // SPDX-SnippetBegin
-    // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+    // SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
     // SPDX-License-Identifier: LicenseRef-SEL
     #[cfg(feature = "enterprise")]
     destroy_temporary_items(server, account_id, ObjectType::ArchivedItem, |value| {
@@ -333,30 +337,23 @@ async fn destroy_calendar_alarms(server: &Server, account_id: u32) -> trc::Resul
             }
             contents.push((document_id, content));
         }
-        let mut tasks = AlarmTasks::pending(task_ids);
+        let mut alarms = EventAlarmPlanner::new(server, account_id);
+        alarms.expect_tasks(AlarmTasks::pending(task_ids));
         let mut batch = BatchBuilder::new();
         for (document_id, content) in contents {
             match content {
                 Some(content) => {
-                    server
-                        .clear_event_alarms(
-                            account_id,
+                    alarms
+                        .clear(
                             document_id,
                             EventAlarmUsers::targets(account_id, content),
-                            &mut tasks,
                             &mut batch,
                         )
                         .await?;
                 }
                 None => {
-                    server
-                        .clear_event_alarms(
-                            account_id,
-                            document_id,
-                            [AlarmTarget::Owner],
-                            &mut tasks,
-                            &mut batch,
-                        )
+                    alarms
+                        .clear(document_id, [AlarmTarget::Owner], &mut batch)
                         .await?;
                 }
             }

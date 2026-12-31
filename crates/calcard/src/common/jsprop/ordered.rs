@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
  * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
  */
@@ -8,12 +8,22 @@ use ahash::{AHashMap, RandomState};
 use std::{borrow::Borrow, hash::Hash, vec::IntoIter};
 
 pub(crate) const INDEX_THRESHOLD: usize = 16;
+pub(crate) const MEMBER_SCAN_LIMIT: usize = 64;
 
 #[derive(Debug)]
 pub(crate) struct OrderedMap<K, V> {
     entries: Vec<(K, V)>,
     index: Option<Box<HashIndex>>,
 }
+
+#[derive(Debug, Default)]
+pub(crate) struct PositionIndex {
+    index: Option<HashIndex>,
+    indexed: usize,
+}
+
+#[derive(Debug)]
+pub(crate) struct PositionIndexes<P>(Option<Box<AHashMap<P, PositionIndex>>>);
 
 #[derive(Debug)]
 struct HashIndex {
@@ -49,6 +59,15 @@ impl<K: Hash + Eq, V> OrderedMap<K, V> {
         Q: Hash + Eq + ?Sized,
     {
         self.position(key).is_some()
+    }
+
+    pub(crate) fn get<Q>(&self, key: &Q) -> Option<&V>
+    where
+        K: Borrow<Q>,
+        Q: Hash + Eq + ?Sized,
+    {
+        let position = self.position(key)?;
+        self.entries.get(position).map(|(_, value)| value)
     }
 
     pub(crate) fn get_mut<Q>(&mut self, key: &Q) -> Option<&mut V>
@@ -142,7 +161,126 @@ impl<K, V> IntoIterator for OrderedMap<K, V> {
     }
 }
 
+impl PositionIndex {
+    pub(crate) fn position<K: Hash + Eq, V>(
+        &mut self,
+        entries: &[(K, V)],
+        key: &K,
+    ) -> Option<usize> {
+        self.position_by(entries, key, |(item, _)| item)
+    }
+
+    pub(crate) fn position_by<'e, T, Q: Hash + Eq>(
+        &mut self,
+        entries: &'e [T],
+        query: Q,
+        key: impl Fn(&'e T) -> Q,
+    ) -> Option<usize> {
+        let scan = || entries.iter().position(|item| key(item) == query);
+        if entries.len() <= MEMBER_SCAN_LIMIT {
+            return scan();
+        }
+        if entries.len() < self.indexed {
+            *self = Self::default();
+        }
+        let index = self
+            .index
+            .get_or_insert_with(|| HashIndex::with_capacity(entries.len()));
+        for (position, item) in entries.iter().enumerate().skip(self.indexed) {
+            index.insert(&key(item), position);
+        }
+        self.indexed = entries.len();
+
+        let position = index.get(&query)?;
+        match entries.get(position) {
+            Some(item) if key(item) == query => Some(position),
+            _ => scan(),
+        }
+    }
+
+    pub(crate) fn upsert<K: Hash + Eq, V>(&mut self, entries: &mut Vec<(K, V)>, key: K, value: V) {
+        let position = self.position(entries, &key);
+        upsert_at(entries, position, key, value);
+    }
+}
+
+fn upsert_at<K, V>(entries: &mut Vec<(K, V)>, position: Option<usize>, key: K, value: V) {
+    match position.and_then(|position| entries.get_mut(position)) {
+        Some((_, current)) => *current = value,
+        None => entries.push((key, value)),
+    }
+}
+
+impl<P> Default for PositionIndexes<P> {
+    fn default() -> Self {
+        Self(None)
+    }
+}
+
+impl<P: Hash + Eq> PositionIndexes<P> {
+    #[inline]
+    pub(crate) fn position<K: Hash + Eq, V>(
+        &mut self,
+        path: P,
+        entries: &[(K, V)],
+        key: &K,
+    ) -> Option<usize> {
+        self.position_by(path, entries, key, |(item, _)| item)
+    }
+
+    #[inline]
+    pub(crate) fn position_by<'e, T, Q: Hash + Eq>(
+        &mut self,
+        path: P,
+        entries: &'e [T],
+        query: Q,
+        key: impl Fn(&'e T) -> Q,
+    ) -> Option<usize> {
+        if entries.len() <= MEMBER_SCAN_LIMIT {
+            entries.iter().position(|item| key(item) == query)
+        } else {
+            self.indexed_position(path, entries, query, key)
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn upsert<K: Hash + Eq, V>(
+        &mut self,
+        path: P,
+        entries: &mut Vec<(K, V)>,
+        key: K,
+        value: V,
+    ) {
+        let position = self.position(path, entries, &key);
+        upsert_at(entries, position, key, value);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn indexed_position<'e, T, Q: Hash + Eq>(
+        &mut self,
+        path: P,
+        entries: &'e [T],
+        query: Q,
+        key: impl Fn(&'e T) -> Q,
+    ) -> Option<usize> {
+        self.0
+            .get_or_insert_default()
+            .entry(path)
+            .or_default()
+            .position_by(entries, query, key)
+    }
+}
+
 impl HashIndex {
+    fn with_capacity(capacity: usize) -> Self {
+        HashIndex {
+            state: RandomState::new(),
+            positions: AHashMap::with_capacity(capacity),
+        }
+    }
+
     #[inline]
     fn build<K: Hash, V>(entries: &[(K, V)]) -> Option<Box<Self>> {
         (entries.len() > INDEX_THRESHOLD).then(|| Self::index(entries))
@@ -151,10 +289,7 @@ impl HashIndex {
     #[cold]
     #[inline(never)]
     fn index<K: Hash, V>(entries: &[(K, V)]) -> Box<Self> {
-        let mut index = Box::new(HashIndex {
-            state: RandomState::new(),
-            positions: AHashMap::with_capacity(entries.len()),
-        });
+        let mut index = Box::new(Self::with_capacity(entries.len()));
         for (position, (key, _)) in entries.iter().enumerate() {
             index.insert(key, position);
         }

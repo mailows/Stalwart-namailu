@@ -1,7 +1,7 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
- * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
+ * SPDX-License-Identifier: AGPL-3.0-only
  */
 
 use smallvec::SmallVec;
@@ -342,7 +342,7 @@ impl<'a> ModifyRecipientRows<'a> {
         columns: PropTagArrayView<'_>,
         limits: &MapiLimits,
     ) -> Result<Self, RopDecodeError> {
-        let columns: SmallVec<[PropTag; 32]> = columns.iter().collect();
+        let columns: SmallVec<PropTag, 32> = columns.iter().collect();
         let start = r.remaining();
         let before = r.offset();
         for _ in 0..count {

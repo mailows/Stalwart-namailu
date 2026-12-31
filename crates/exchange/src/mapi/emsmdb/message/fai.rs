@@ -1,7 +1,7 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
- * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
+ * SPDX-License-Identifier: AGPL-3.0-only
  */
 
 use super::{
@@ -16,8 +16,12 @@ use super::{
 use crate::{
     cache::ExchangeCacheFetch,
     eas::folder_sync::MAX_STATE_ATTEMPTS,
+    ews::config::write_work_hours_config,
     folders::{FolderEntry, FolderNode, SpecialFolder},
-    junk::{apply_junk_rule, junk_baseline, junk_rule},
+    junk::{
+        JunkShift, NO_JUNK_LISTS, apply_junk_rule, junk_baseline, junk_rule, revert_junk_changes,
+        shift_junk_lists,
+    },
     mapi::{
         emsmdb::{
             access::LogonAccess,
@@ -38,17 +42,21 @@ use crate::{
         },
         object::ObjectVersion,
     },
+    work_hours::{
+        apply_work_hours, is_calendar, is_default_calendar, is_work_hours_class, target_work_hours,
+    },
 };
 use exchange_proto::{
     common::{FileTime, UtcSeconds},
     convert::{
         model::{MessageContent, PropBag as ContentBag},
         tags::message_flags,
+        work_hours::WorkHours,
     },
     ids::ReplGuid,
     mapi::{
         ErrorCode,
-        junk_rule::JunkLists,
+        junk_rule::{EXTENDED_RULE_CLASS, JunkLists, JunkRule},
         prop::{OwnedPropValue, PropKey, PropKeyRef, tags},
     },
 };
@@ -97,24 +105,44 @@ impl From<FaiRecordError> for RopError {
     }
 }
 
+pub(crate) fn row_junk_lists(row: &Archive<ArchiveBytes>) -> trc::Result<Option<JunkLists>> {
+    let fai = row.unarchive::<FaiMessage>()?;
+    if !fai
+        .message_class
+        .as_str()
+        .eq_ignore_ascii_case(EXTENDED_RULE_CLASS)
+    {
+        return Ok(None);
+    }
+    let lists = junk_baseline(&fai_props(fai).props);
+    Ok((!lists.is_empty()).then_some(lists))
+}
+
 pub(crate) fn creation_stamp() -> FileTime {
     FileTime::from_utc(UtcSeconds(i64::try_from(now()).unwrap_or(i64::MAX)), 0)
 }
 
 pub(crate) fn fai_record(
     content: &MessageContent,
-    rule_size_limit: Option<u64>,
+    rule_size_limit: u64,
     kind: FaiKind,
 ) -> Result<FaiMessage, FaiRecordError> {
     if !content.attachments.is_empty() {
         return Err(FaiRecordError::Attachments);
     }
-    if let Some(limit) = rule_size_limit
-        && let Some(OwnedPropValue::Binary(condition)) = content
-            .props
-            .get_any(PropKeyRef::Tag(tags::EXTENDED_RULE_MESSAGE_CONDITION.id()))
-        && u64::try_from(condition.len()).unwrap_or(u64::MAX) > limit
-    {
+    let rule_size = [
+        tags::EXTENDED_RULE_MESSAGE_CONDITION,
+        tags::EXTENDED_RULE_MESSAGE_ACTIONS,
+    ]
+    .into_iter()
+    .filter_map(
+        |tag| match content.props.get_any(PropKeyRef::Tag(tag.id())) {
+            Some(OwnedPropValue::Binary(value)) => Some(value.len()),
+            _ => None,
+        },
+    )
+    .fold(0usize, usize::saturating_add);
+    if u64::try_from(rule_size).unwrap_or(u64::MAX) > rule_size_limit {
         return Err(FaiRecordError::RuleTooLarge);
     }
     let message_class = match content
@@ -230,6 +258,42 @@ impl RopContext<'_, '_> {
         FaiFolder::new(node).ok_or(ErrorCode::NOT_FOUND)
     }
 
+    pub(in crate::mapi::emsmdb) async fn work_hours_target(
+        &mut self,
+        mailbox_id: u32,
+        folder: FaiFolder,
+    ) -> trc::Result<Option<WorkHours>> {
+        if !is_calendar(folder) {
+            return Ok(None);
+        }
+        let tree = self.folder_tree(mailbox_id).await?;
+        Ok(
+            target_work_hours(self.request.server, mailbox_id, &tree, folder)
+                .await
+                .unwrap_or_else(|err| {
+                    trc::error!(err.details("Failed to refresh the Outlook working hours"));
+                    None
+                }),
+        )
+    }
+
+    pub(in crate::mapi::emsmdb) async fn refresh_work_hours(
+        &self,
+        mailbox_id: u32,
+        folder: FaiFolder,
+        hours: &WorkHours,
+    ) -> bool {
+        let server = self.request.server;
+        let access_token = self.request.access_token;
+        match write_work_hours_config(server, access_token, mailbox_id, folder, hours).await {
+            Ok(()) => true,
+            Err(err) => {
+                trc::error!(err.details("Failed to refresh the Outlook working hours"));
+                false
+            }
+        }
+    }
+
     pub(in crate::mapi::emsmdb) async fn fai_target(
         &mut self,
         mailbox_id: u32,
@@ -303,7 +367,7 @@ impl RopContext<'_, '_> {
     pub(super) async fn save_fai(
         &mut self,
         message: &MessageObject,
-        target: SaveTarget,
+        target: SaveTarget<'_>,
         import: Option<&ImportSave>,
     ) -> Result<(MapiId, Option<u64>), RopError> {
         let folder = self.fai_target(message.mailbox_id, message.folder).await?;
@@ -318,6 +382,28 @@ impl RopContext<'_, '_> {
         let junk = (kind == FaiKind::Associated && is_rules_folder(message.folder))
             .then(|| junk_rule(&staged.content.props, message.mailbox_id))
             .flatten();
+        let parsed_hours = (kind == FaiKind::Associated
+            && is_calendar(folder)
+            && is_work_hours_class(&record.message_class))
+        .then(|| {
+            match staged
+                .content
+                .props
+                .get_any(PropKeyRef::Tag(tags::ROAMING_XML_STREAM.id()))
+            {
+                Some(OwnedPropValue::Binary(xml)) => WorkHours::parse(xml),
+                _ => None,
+            }
+        })
+        .flatten();
+        let work_hours = match parsed_hours {
+            Some(hours)
+                if is_default_calendar(&*self.folder_tree(message.mailbox_id).await?, folder) =>
+            {
+                Some(hours)
+            }
+            _ => None,
+        };
         let base = target.base.map(|id| id.id);
         let server = self.request.server;
         let access_token = self.request.access_token;
@@ -329,7 +415,7 @@ impl RopContext<'_, '_> {
             ObjectVersion::Client(import.version.clone())
         });
         if let (None, Some(key)) = (base, import.and_then(|import| import.item)) {
-            let key = FaiClientKey::new(key).ok_or(ErrorCode::INVALID_PARAM)?;
+            let key = FaiClientKey::new(key.item).ok_or(ErrorCode::INVALID_PARAM)?;
             let mut record = record;
             stamp_creation_time(&mut record.properties, creation_stamp());
             for _ in 0..MAX_STATE_ATTEMPTS {
@@ -338,16 +424,20 @@ impl RopContext<'_, '_> {
                     message: record.clone(),
                     version: version.clone(),
                 };
-                match server.commit_fai(owner, folder, change).await {
+                let undo = match &junk {
+                    Some(junk) => Some(
+                        apply_junk_rule(server, access_token, account_id, junk, &NO_JUNK_LISTS)
+                            .await?,
+                    ),
+                    None => None,
+                };
+                let result = server.commit_fai(owner, folder, change).await;
+                if !matches!(result, Ok(FaiCommit::Written { .. })) {
+                    revert_junk_changes(server, access_token, account_id, undo.as_slice()).await;
+                }
+                match result {
                     Ok(FaiCommit::Written { id, change }) => {
-                        apply_junk_rule(
-                            server,
-                            access_token,
-                            account_id,
-                            junk,
-                            JunkLists::default(),
-                        )
-                        .await;
+                        apply_work_hours(server, account_id, work_hours).await;
                         return Ok((MapiId::new(IdSpace::Fai, id), Some(change)));
                     }
                     Ok(FaiCommit::Conflict) => {
@@ -371,7 +461,6 @@ impl RopContext<'_, '_> {
             SaveMode::Checked => target.origin,
             SaveMode::Force => None,
         };
-        let mut baseline = JunkLists::default();
         let (id, change) = self
             .write_fai(
                 FaiSave {
@@ -383,28 +472,41 @@ impl RopContext<'_, '_> {
                 },
                 base,
                 checked,
-                junk.is_some().then_some(&mut baseline),
+                junk.as_ref(),
             )
             .await?;
-        apply_junk_rule(server, access_token, account_id, junk, baseline).await;
+        apply_work_hours(server, account_id, work_hours).await;
         Ok((MapiId::new(IdSpace::Fai, id), Some(change)))
     }
 
     pub(in crate::mapi::emsmdb) async fn move_fai(
         &mut self,
         account_id: u32,
-        (from, id): (FaiFolder, u32),
-        to: FaiFolder,
+        (from, id, from_rules): (FaiFolder, u32, bool),
+        (to, to_rules): (FaiFolder, bool),
         key: Option<FaiClientKey>,
         row: Archive<ArchiveBytes>,
         (version, replica): (&MoveVersion, ReplGuid),
     ) -> Result<(u32, u64), RopError> {
         let server = self.request.server;
+        let access_token = self.request.access_token;
         let owner = server
-            .exchange_quota_owner(self.request.access_token, account_id)
+            .exchange_quota_owner(access_token, account_id)
             .await?;
         let max_size = server.core.exchange.max_object_size;
         let source_change = row.unarchive::<FaiMessage>()?.change.to_native();
+        let lists = if from_rules != to_rules {
+            row_junk_lists(&row)?
+        } else {
+            None
+        };
+        let shift: Option<JunkShift<'_>> = lists.as_ref().map(|lists| {
+            if from_rules {
+                (lists, &NO_JUNK_LISTS)
+            } else {
+                (&NO_JUNK_LISTS, lists)
+            }
+        });
         for _ in 0..MAX_STATE_ATTEMPTS {
             let mut batch = BatchBuilder::new();
             let (moved, change) = match key {
@@ -461,7 +563,12 @@ impl RopContext<'_, '_> {
                 max_size,
             }
             .build(&mut batch)?;
-            match server.commit_batch(batch).await {
+            let undo = shift_junk_lists(server, access_token, account_id, shift.as_slice()).await?;
+            let result = server.commit_batch(batch).await;
+            if result.is_err() {
+                revert_junk_changes(server, access_token, account_id, &undo).await;
+            }
+            match result {
                 Ok(_) => {
                     server.mark_exchange_stale(account_id);
                     self.invalidate_mailbox();
@@ -521,7 +628,7 @@ impl RopContext<'_, '_> {
         save: FaiSave,
         base: Option<u32>,
         checked: Option<u64>,
-        mut baseline: Option<&mut JunkLists>,
+        junk: Option<&JunkRule>,
     ) -> Result<(u32, u64), RopError> {
         let FaiSave {
             account_id,
@@ -534,6 +641,7 @@ impl RopContext<'_, '_> {
             stamp_creation_time(&mut record.properties, creation_stamp());
         }
         let server = self.request.server;
+        let access_token = self.request.access_token;
         let max_size = server.core.exchange.max_object_size;
         for _ in 0..MAX_STATE_ATTEMPTS {
             let previous = match base {
@@ -577,13 +685,18 @@ impl RopContext<'_, '_> {
                 change,
                 ..record.clone()
             };
-            if let Some(previous) = &previous {
-                let previous = previous.unarchive::<FaiMessage>()?;
+            let previous_fai = previous
+                .as_ref()
+                .map(|previous| previous.unarchive::<FaiMessage>())
+                .transpose()?;
+            if let Some(previous) = previous_fai {
                 carry_creation_time(&mut message.properties, previous.properties.iter());
-                if let Some(baseline) = baseline.as_deref_mut() {
-                    *baseline = junk_baseline(&fai_props(previous).props);
-                }
             }
+            let baseline = junk.map(|_| {
+                previous_fai
+                    .map(|previous| junk_baseline(&fai_props(previous).props))
+                    .unwrap_or_default()
+            });
             let write = FaiWrite {
                 owner,
                 folder,
@@ -600,7 +713,17 @@ impl RopContext<'_, '_> {
                 }
                 Err(err) => return Err(err.into()),
             }
-            match server.commit_batch(batch).await {
+            let undo = match junk.zip(baseline.as_ref()) {
+                Some((junk, baseline)) => {
+                    Some(apply_junk_rule(server, access_token, account_id, junk, baseline).await?)
+                }
+                None => None,
+            };
+            let result = server.commit_batch(batch).await;
+            if result.is_err() {
+                revert_junk_changes(server, access_token, account_id, undo.as_slice()).await;
+            }
+            match result {
                 Ok(_) => {
                     server.mark_exchange_stale(account_id);
                     return Ok((id, change));
@@ -624,9 +747,12 @@ impl RopContext<'_, '_> {
         ids.sort_unstable();
         ids.dedup();
         let folder = self.fai_target(mailbox_id, counter).await?;
+        let rules_folder = is_rules_folder(counter);
         let mut partial = false;
         for chunk in ids.chunks(MAX_FAI_DELETES) {
-            partial |= self.delete_fai(mailbox_id, folder, chunk).await?;
+            partial |= self
+                .delete_fai(mailbox_id, folder, chunk, rules_folder)
+                .await?;
         }
         self.invalidate_mailbox();
         Ok(partial)
@@ -658,10 +784,12 @@ impl RopContext<'_, '_> {
         account_id: u32,
         folder: FaiFolder,
         ids: &[u32],
+        rules_folder: bool,
     ) -> Result<bool, RopError> {
         let server = self.request.server;
+        let access_token = self.request.access_token;
         let owner = server
-            .exchange_quota_owner(self.request.access_token, account_id)
+            .exchange_quota_owner(access_token, account_id)
             .await?;
         let max_size = server.core.exchange.max_object_size;
         let mut rows = Vec::<(u32, Archive<ArchiveBytes>)>::with_capacity(ids.len());
@@ -683,6 +811,13 @@ impl RopContext<'_, '_> {
             if count == 0 {
                 return Ok(missing);
             }
+            let removed = if rules_folder {
+                rows.iter()
+                    .filter_map(|(_, row)| row_junk_lists(row).transpose())
+                    .collect::<Result<Vec<_>, _>>()?
+            } else {
+                Vec::new()
+            };
             let reservation = server
                 .reserve_exchange_ids(account_id, [(ExchangeCounter::Change, count)])
                 .await?;
@@ -701,7 +836,16 @@ impl RopContext<'_, '_> {
                 }
                 .build(&mut batch)?;
             }
-            match server.commit_batch(batch).await {
+            let shifts = removed
+                .iter()
+                .map(|lists| (lists, &NO_JUNK_LISTS))
+                .collect::<Vec<JunkShift<'_>>>();
+            let undo = shift_junk_lists(server, access_token, account_id, &shifts).await?;
+            let result = server.commit_batch(batch).await;
+            if result.is_err() {
+                revert_junk_changes(server, access_token, account_id, &undo).await;
+            }
+            match result {
                 Ok(_) => {
                     server.mark_exchange_stale(account_id);
                     return Ok(missing);

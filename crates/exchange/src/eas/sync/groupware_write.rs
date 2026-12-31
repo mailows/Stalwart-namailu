@@ -1,7 +1,7 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
- * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
+ * SPDX-License-Identifier: AGPL-3.0-only
  */
 
 use super::{
@@ -11,7 +11,14 @@ use super::{
 };
 use crate::{
     access::{WriteOp, allows_write},
-    eas::{context::EasContext, convert::body::incoming_text, folder_sync::MAX_STATE_ATTEMPTS},
+    eas::{
+        context::EasContext,
+        convert::{
+            body::{incoming_html, incoming_text},
+            event_attachment::{AttachmentEditError, AttachmentEdits, AttachmentReply, EventItem},
+        },
+        folder_sync::MAX_STATE_ATTEMPTS,
+    },
     groupware_write::{
         EventEdit, WriteFailure, assert_card_room, card_failure, card_name, card_size, ical_size,
         new_card, new_uid, store_failure,
@@ -30,11 +37,11 @@ use common::{GroupwareResources, PROD_ID, Server, auth::AccountInfo};
 use exchange_proto::{
     convert::{
         ical::{
-            MeetingRole,
+            EventAttachmentRef, MeetingRole,
             eas::{
-                EventChange, EventUpdate, TaskUpdate, TaskWrite, event_change_from_eas,
-                event_from_eas, occurrence_change_from_eas, occurrence_delete_from_eas,
-                todo_from_eas,
+                EventChange, EventUpdate, TaskUpdate, TaskWrite, TaskWritten,
+                event_change_from_eas, event_from_eas, occurrence_change_from_eas,
+                occurrence_delete_from_eas, todo_from_eas,
             },
             event_meeting_role,
         },
@@ -55,19 +62,24 @@ use groupware::{
     cache::GroupwareCache,
     calendar::{
         CalendarEventContent,
-        write::{
-            EventCreate, EventDeletion, EventWrite, EventWriteError, EventWriter, ItipMode,
-            assert_unique_uid,
+        event::{
+            validate::EventUids,
+            writer::{
+                AttendeeLimit, CreateOptions, EventCreate, EventDeletion, EventWrite,
+                EventWriteError, EventWriter, ItipMode,
+            },
         },
+        privacy::EventViewer,
     },
     contact::{
         ContactCardContent,
-        write::{CardCreate, CardWriteError, CardWriter},
+        writer::{CardCreate, CardWriteError, CardWriter},
     },
+    write::WriteContext,
 };
 use jiff::Timestamp;
 use registry::schema::enums::StorageQuota;
-use smallvec::smallvec;
+use smallvec::SmallVec;
 use std::sync::Arc;
 use store::{
     ValueKey,
@@ -90,10 +102,12 @@ type Outcome<T> = trc::Result<Result<T, SyncStatus>>;
 struct Added {
     document_id: u32,
     uid: Option<String>,
+    attachments: Vec<(String, EventAttachmentRef)>,
 }
 
 enum Created {
     New(Added, Option<u64>),
+    Adjusted(Added, Option<u64>),
     Existing(Added),
 }
 
@@ -101,6 +115,7 @@ enum Created {
 enum Edited {
     Unchanged,
     Written(Option<u64>),
+    Adjusted(Option<u64>),
 }
 
 impl Created {
@@ -109,6 +124,7 @@ impl Created {
             Added {
                 document_id,
                 uid: None,
+                attachments: Vec::new(),
             },
             change_id,
         )
@@ -148,6 +164,7 @@ pub(super) struct GroupwareWriter<'x> {
     created: usize,
     conflicts: Option<&'x RoaringBitmap>,
     pub own: RoaringBitmap,
+    pub adjusted: RoaringBitmap,
     pub bound: OwnBound,
     pub client_ids: Vec<EasClientId>,
     pub wrote: bool,
@@ -176,6 +193,7 @@ impl<'x> GroupwareWriter<'x> {
             created: 0,
             conflicts: None,
             own: RoaringBitmap::new(),
+            adjusted: RoaringBitmap::new(),
             bound: OwnBound::default(),
             client_ids: Vec::new(),
             wrote: false,
@@ -219,12 +237,17 @@ impl<'x> GroupwareWriter<'x> {
                     _ => self.add(client_id, data, view).await?,
                 };
                 Some(match outcome {
-                    Ok(Added { document_id, uid }) => ItemReply::Add {
+                    Ok(Added {
+                        document_id,
+                        uid,
+                        attachments,
+                    }) => ItemReply::Add {
                         class: *class,
                         client_id: client_id.to_string(),
                         server_id: Some(self.ctx.server_id(self.target.container_id, document_id)),
                         status: SyncStatus::SUCCESS,
                         uid,
+                        attachments: self.event_item(document_id).replies(attachments),
                     },
                     Err(status) => ItemReply::Add {
                         class: *class,
@@ -232,6 +255,7 @@ impl<'x> GroupwareWriter<'x> {
                         server_id: None,
                         status,
                         uid: None,
+                        attachments: Vec::new(),
                     },
                 })
             }
@@ -245,23 +269,26 @@ impl<'x> GroupwareWriter<'x> {
                     Some(instance) => ItemEdit::Occurrence(*instance, data),
                     None => ItemEdit::Item(data),
                 };
-                self.change(server_id, edit, view)
-                    .await?
-                    .err()
-                    .map(|status| ItemReply::Change {
-                        server_id: server_id.to_string(),
-                        instance_id: *instance_id,
-                        status,
-                    })
+                let (status, attachments) = match self.change(server_id, edit, view).await? {
+                    Ok(attachments) if attachments.is_empty() => return Ok(None),
+                    Ok(attachments) => (SyncStatus::SUCCESS, attachments),
+                    Err(status) => (status, Vec::new()),
+                };
+                Some(ItemReply::Change {
+                    server_id: server_id.to_string(),
+                    instance_id: *instance_id,
+                    status,
+                    attachments,
+                })
             }
             ClientCommand::Delete {
                 server_id,
                 instance_id,
             } => match instance_id {
-                Some(instance) => {
-                    self.change(server_id, ItemEdit::Exclude(*instance), view)
-                        .await?
-                }
+                Some(instance) => self
+                    .change(server_id, ItemEdit::Exclude(*instance), view)
+                    .await?
+                    .map(drop),
                 None => self.delete(server_id, view).await?,
             }
             .err()
@@ -288,6 +315,7 @@ impl<'x> GroupwareWriter<'x> {
             Some(known) => Added {
                 document_id: known.server_id,
                 uid: None,
+                attachments: Vec::new(),
             },
             None if !self.permits(WriteOp::Create) => {
                 return Ok(Err(SyncStatus::CONVERSION_ERROR));
@@ -303,6 +331,13 @@ impl<'x> GroupwareWriter<'x> {
                         self.created += 1;
                         self.wrote = true;
                         self.bound.record(change_id);
+                        added
+                    }
+                    Ok(Created::Adjusted(added, change_id)) => {
+                        self.created += 1;
+                        self.wrote = true;
+                        self.bound.record(change_id);
+                        self.adjusted.insert(added.document_id);
                         added
                     }
                     Ok(Created::Existing(added)) => added,
@@ -325,7 +360,7 @@ impl<'x> GroupwareWriter<'x> {
         server_id: &str,
         edit: ItemEdit<'_, '_>,
         view: &ClientView,
-    ) -> Outcome<()> {
+    ) -> Outcome<Vec<AttachmentReply>> {
         if !self.permits(WriteOp::Update) {
             return Ok(Err(SyncStatus::CONVERSION_ERROR));
         }
@@ -352,25 +387,36 @@ impl<'x> GroupwareWriter<'x> {
             return Ok(Err(SyncStatus::OBJECT_NOT_FOUND));
         }
         let outcome = match (self.target.kind, edit) {
-            (GroupwareKind::Contacts, ItemEdit::Item(data)) => {
-                self.change_contact(document_id, data).await?
-            }
-            (GroupwareKind::Tasks, ItemEdit::Item(data)) => {
-                self.change_task(document_id, data).await?
-            }
+            (GroupwareKind::Contacts, ItemEdit::Item(data)) => self
+                .change_contact(document_id, data)
+                .await?
+                .map(|edited| (edited, Vec::new())),
+            (GroupwareKind::Tasks, ItemEdit::Item(data)) => self
+                .change_task(document_id, data)
+                .await?
+                .map(|edited| (edited, Vec::new())),
             (GroupwareKind::Calendar, edit) => self.change_event(document_id, edit).await?,
             (GroupwareKind::Contacts | GroupwareKind::Tasks, _) => {
                 Err(SyncStatus::CONVERSION_ERROR)
             }
         };
-        Ok(outcome.map(|edited| {
-            if let Edited::Written(change_id) = edited {
-                self.wrote = true;
-                self.bound.record(change_id);
+        Ok(outcome.map(|(edited, attachments)| {
+            match edited {
+                Edited::Unchanged => {}
+                Edited::Written(change_id) => {
+                    self.wrote = true;
+                    self.bound.record(change_id);
+                }
+                Edited::Adjusted(change_id) => {
+                    self.wrote = true;
+                    self.bound.record(change_id);
+                    self.adjusted.insert(document_id);
+                }
             }
             if !self.is_conflict(document_id) {
                 self.own.insert(document_id);
             }
+            self.event_item(document_id).replies(attachments)
         }))
     }
 
@@ -599,6 +645,7 @@ impl<'x> GroupwareWriter<'x> {
             return Ok(Ok(Created::Existing(Added {
                 document_id,
                 uid: None,
+                attachments: Vec::new(),
             })));
         }
         let name = if stable {
@@ -611,12 +658,14 @@ impl<'x> GroupwareWriter<'x> {
         let update = TaskUpdate {
             task: &task,
             description: description.as_deref(),
+            description_html: task.body.as_ref().and_then(incoming_html),
             write: TaskWrite::Add,
             now,
+            zone: self.ctx.zone(self.server).await?,
         };
-        if todo_from_eas(&mut ical, &update).is_err() {
+        let Ok(converted) = todo_from_eas(&mut ical, &update) else {
             return Ok(Err(SyncStatus::CONVERSION_ERROR));
-        }
+        };
         let Some(size) = ical_size(self.server, &ical) else {
             return Ok(Err(SyncStatus::CONVERSION_ERROR));
         };
@@ -641,13 +690,26 @@ impl<'x> GroupwareWriter<'x> {
             Err(err) => Err(err),
         };
         match written {
-            Ok(written) => Ok(Ok(Created::new(written.document_id, written.change_id))),
+            Ok(written) => {
+                let added = Added {
+                    document_id: written.document_id,
+                    uid: None,
+                    attachments: Vec::new(),
+                };
+                Ok(Ok(match converted {
+                    TaskWritten::Adjusted => Created::Adjusted(added, written.change_id),
+                    TaskWritten::Changed | TaskWritten::Unchanged => {
+                        Created::New(added, written.change_id)
+                    }
+                }))
+            }
             Err(EventWriteError::UidConflict { document_id, .. })
                 if stable && view.shows(document_id) =>
             {
                 Ok(Ok(Created::Existing(Added {
                     document_id,
                     uid: None,
+                    attachments: Vec::new(),
                 })))
             }
             Err(err) => event_status(err).map(Err),
@@ -680,7 +742,9 @@ impl<'x> GroupwareWriter<'x> {
         let update = EventUpdate {
             calendar: &calendar,
             description: description.as_deref(),
+            description_html: calendar.body.as_ref().and_then(incoming_html),
             organizer: writer
+                .ctx
                 .account_info
                 .addresses()
                 .first()
@@ -691,6 +755,9 @@ impl<'x> GroupwareWriter<'x> {
         if event_from_eas(&mut ical, &update).is_err() {
             return Ok(Err(SyncStatus::CONVERSION_ERROR));
         }
+        let Ok(edits) = self.attachment_edits(&mut ical, &calendar, None) else {
+            return Ok(Err(SyncStatus::CONVERSION_ERROR));
+        };
         let Some(size) = ical_size(self.server, &ical) else {
             return Ok(Err(SyncStatus::CONVERSION_ERROR));
         };
@@ -698,6 +765,7 @@ impl<'x> GroupwareWriter<'x> {
             return Ok(Ok(Created::Existing(Added {
                 document_id,
                 uid: modern.then_some(uid),
+                attachments: Vec::new(),
             })));
         }
         if let Err(err) = self.assert_room(StorageQuota::MaxCalendarEvents).await {
@@ -706,7 +774,7 @@ impl<'x> GroupwareWriter<'x> {
         let written = match writer.prepare_create(self.target.container_id, &ical).await {
             Ok(new) => {
                 writer
-                    .create(
+                    .create_with(
                         new,
                         EventCreate {
                             name: format!("{}{ICAL_EXTENSION}", new_uid()),
@@ -717,6 +785,10 @@ impl<'x> GroupwareWriter<'x> {
                             } else {
                                 ItipMode::Suppress
                             },
+                        },
+                        CreateOptions {
+                            attendee_limit: AttendeeLimit::Organized,
+                            ..Default::default()
                         },
                     )
                     .await
@@ -729,6 +801,7 @@ impl<'x> GroupwareWriter<'x> {
                 Added {
                     document_id: written.document_id,
                     uid: reply_uid,
+                    attachments: edits.added,
                 },
                 written.change_id,
             ))),
@@ -738,6 +811,7 @@ impl<'x> GroupwareWriter<'x> {
                 Ok(Ok(Created::Existing(Added {
                     document_id,
                     uid: reply_uid,
+                    attachments: Vec::new(),
                 })))
             }
             Err(err) => event_status(err).map(Err),
@@ -762,14 +836,16 @@ impl<'x> GroupwareWriter<'x> {
         let update = TaskUpdate {
             task: &task,
             description: description.as_deref(),
+            description_html: task.body.as_ref().and_then(incoming_html),
             write: TaskWrite::Change,
             now: Timestamp::now(),
+            zone: self.ctx.zone(self.server).await?,
         };
-        match todo_from_eas(&mut ical, &update) {
-            Ok(true) => {}
-            Ok(false) => return Ok(Ok(Edited::Unchanged)),
+        let converted = match todo_from_eas(&mut ical, &update) {
+            Ok(TaskWritten::Unchanged) => return Ok(Ok(Edited::Unchanged)),
+            Ok(converted) => converted,
             Err(_) => return Ok(Err(SyncStatus::CONVERSION_ERROR)),
-        }
+        };
         if self.is_conflict(document_id) {
             return Ok(Err(SyncStatus::CONFLICT));
         }
@@ -778,19 +854,32 @@ impl<'x> GroupwareWriter<'x> {
         }
         match edit.commit(ical, ItipMode::Suppress).await {
             Ok(EventWrite::Unchanged) => Ok(Ok(Edited::Unchanged)),
-            Ok(EventWrite::Written(written)) => Ok(Ok(Edited::Written(written.change_id))),
+            Ok(EventWrite::Written(written)) => Ok(Ok(match converted {
+                TaskWritten::Adjusted => Edited::Adjusted(written.change_id),
+                TaskWritten::Changed | TaskWritten::Unchanged => Edited::Written(written.change_id),
+            })),
             Err(err) => event_status(err).map(Err),
         }
     }
 
-    async fn change_event(&self, document_id: u32, item: ItemEdit<'_, '_>) -> Outcome<Edited> {
+    async fn change_event(
+        &self,
+        document_id: u32,
+        item: ItemEdit<'_, '_>,
+    ) -> Outcome<(Edited, Vec<(String, EventAttachmentRef)>)> {
         let calendar = match item {
-            ItemEdit::Item(data) | ItemEdit::Occurrence(_, data) => {
+            ItemEdit::Item(data) => {
                 let Some(calendar) = self.parse_calendar(data) else {
                     return Ok(Err(SyncStatus::CONVERSION_ERROR));
                 };
                 Some(calendar)
             }
+            ItemEdit::Occurrence(_, data) => match self.parse_calendar(data) {
+                Some(calendar) if !AttachmentEdits::is_requested(calendar.attachments.as_ref()) => {
+                    Some(calendar)
+                }
+                _ => return Ok(Err(SyncStatus::CONVERSION_ERROR)),
+            },
             ItemEdit::Exclude(_) => None,
         };
         let writer = self.event_writer().await?;
@@ -807,7 +896,8 @@ impl<'x> GroupwareWriter<'x> {
         let change = calendar.as_deref().map(|calendar| EventChange {
             calendar,
             description: description.as_deref(),
-            owner: writer.account_info.addresses(),
+            description_html: calendar.body.as_ref().and_then(incoming_html),
+            owner: writer.ctx.account_info.addresses(),
             version: self.ctx.version,
             ghosting: self.ghosting,
             now: Timestamp::now(),
@@ -824,10 +914,20 @@ impl<'x> GroupwareWriter<'x> {
                 return Ok(Err(SyncStatus::CONVERSION_ERROR));
             }
         };
-        match converted {
-            Ok(true) => {}
-            Ok(false) => return Ok(Ok(Edited::Unchanged)),
-            Err(_) => return Ok(Err(SyncStatus::CONVERSION_ERROR)),
+        let Ok(converted) = converted else {
+            return Ok(Err(SyncStatus::CONVERSION_ERROR));
+        };
+        let edits = match (item, &calendar) {
+            (ItemEdit::Item(_), Some(calendar)) => {
+                match self.attachment_edits(&mut ical, calendar, Some(document_id)) {
+                    Ok(edits) => edits,
+                    Err(_) => return Ok(Err(SyncStatus::CONVERSION_ERROR)),
+                }
+            }
+            _ => AttachmentEdits::default(),
+        };
+        if !converted && !edits.changed {
+            return Ok(Ok((Edited::Unchanged, Vec::new())));
         }
         if !matches!(item, ItemEdit::Exclude(_)) && self.is_conflict(document_id) {
             return Ok(Err(SyncStatus::CONFLICT));
@@ -835,14 +935,16 @@ impl<'x> GroupwareWriter<'x> {
         if ical_size(self.server, &ical).is_none() {
             return Ok(Err(SyncStatus::CONVERSION_ERROR));
         }
-        let itip = if organized || self.organizes(&writer, &ical) {
+        let itip = if (organized || self.organizes(&writer, &ical)) && !edit.is_draft()? {
             ItipMode::Send
         } else {
             ItipMode::Suppress
         };
         match edit.commit(ical, itip).await {
-            Ok(EventWrite::Unchanged) => Ok(Ok(Edited::Unchanged)),
-            Ok(EventWrite::Written(written)) => Ok(Ok(Edited::Written(written.change_id))),
+            Ok(EventWrite::Unchanged) => Ok(Ok((Edited::Unchanged, Vec::new()))),
+            Ok(EventWrite::Written(written)) => {
+                Ok(Ok((Edited::Written(written.change_id), edits.added)))
+            }
             Err(err) => event_status(err).map(Err),
         }
     }
@@ -852,13 +954,39 @@ impl<'x> GroupwareWriter<'x> {
             .is_some_and(|conflicts| conflicts.contains(document_id))
     }
 
+    fn event_item(&self, document_id: u32) -> EventItem {
+        EventItem {
+            account: self.ctx.account_id,
+            container: self.target.container_id,
+            document_id,
+        }
+    }
+
+    fn attachment_edits(
+        &self,
+        ical: &mut ICalendar,
+        calendar: &Calendar<'_>,
+        document_id: Option<u32>,
+    ) -> Result<AttachmentEdits, AttachmentEditError> {
+        if self.ctx.version < ProtocolVersion::V160 {
+            return Ok(AttachmentEdits::default());
+        }
+        AttachmentEdits::apply(
+            ical,
+            calendar.attachments.as_ref(),
+            document_id.map(|document_id| self.event_item(document_id)),
+            self.server.core.groupware.max_ical_size,
+        )
+    }
+
     fn schedules(&self) -> bool {
         self.ctx.version >= ProtocolVersion::V160
     }
 
     fn organizes(&self, writer: &EventWriter<'_>, ical: &ICalendar) -> bool {
         self.schedules()
-            && event_meeting_role(ical, writer.account_info.addresses()) == MeetingRole::Organizer
+            && event_meeting_role(ical, writer.ctx.account_info.addresses())
+                == MeetingRole::Organizer
     }
 
     async fn delete_itip(
@@ -888,7 +1016,7 @@ impl<'x> GroupwareWriter<'x> {
                     .server
                     .store()
                     .get_value::<Archive<ArchiveBytes>>(ValueKey::property(
-                        writer.account_id,
+                        writer.ctx.account_id,
                         Collection::CalendarEvent,
                         document_id,
                         CalendarEventField::Content,
@@ -900,14 +1028,16 @@ impl<'x> GroupwareWriter<'x> {
                 };
                 stored = content
                     .unarchive::<CalendarEventContent>()
-                    .and_then(|content| rkyv_deserialize::<_, ICalendar>(&content.data.event))
+                    .and_then(|content| {
+                        rkyv_deserialize::<_, ICalendar>(&content.unfiltered().event)
+                    })
                     .caused_by(trc::location!())?;
                 deletion.set_content(content);
                 &stored
             }
         };
         Ok(
-            match event_meeting_role(ical, writer.account_info.addresses()) {
+            match event_meeting_role(ical, writer.ctx.account_info.addresses()) {
                 MeetingRole::Organizer => ItipMode::Send,
                 MeetingRole::Attendee | MeetingRole::None => ItipMode::Suppress,
             },
@@ -959,13 +1089,13 @@ impl<'x> GroupwareWriter<'x> {
             .get_or_try_init(|| self.server.account_info(self.ctx.account_id))
             .await
             .caused_by(trc::location!())?;
-        Ok(EventWriter {
+        Ok(EventWriter::new(WriteContext {
             server: self.server,
             access_token: &self.ctx.access_token,
             account_id: self.ctx.account_id,
             resources: self.resources,
             account_info,
-        })
+        }))
     }
 
     fn card_writer(&self) -> CardWriter<'_> {
@@ -1016,7 +1146,9 @@ fn event_status(err: EventWriteError) -> trc::Result<SyncStatus> {
         | EventWriteError::UnsupportedComponent
         | EventWriteError::ScheduleTagMismatch
         | EventWriteError::UserData(_)
+        | EventWriteError::TooManyAttendees(_)
         | EventWriteError::TooManyRecipients
+        | EventWriteError::Refused(_)
         | EventWriteError::Scheduling(..) => Ok(SyncStatus::CONVERSION_ERROR),
         EventWriteError::Store(err) => store_status(err),
     }
@@ -1041,7 +1173,7 @@ fn skeleton(kind: ICalendarComponentType, uid: &str, now: Timestamp) -> ICalenda
     let text = |name, value: &str| ICalendarEntry {
         name,
         params: Vec::new(),
-        values: smallvec![ICalendarValue::Text(value.to_string())],
+        values: SmallVec::from([ICalendarValue::Text(value.to_string())]),
     };
     ICalendar {
         components: vec![
@@ -1060,9 +1192,9 @@ fn skeleton(kind: ICalendarComponentType, uid: &str, now: Timestamp) -> ICalenda
                     ICalendarEntry {
                         name: ICalendarProperty::Dtstamp,
                         params: Vec::new(),
-                        values: smallvec![ICalendarValue::PartialDateTime(
-                            PartialDateTime::from_utc_timestamp(now.as_second())
-                        )],
+                        values: SmallVec::from([ICalendarValue::PartialDateTime(
+                            PartialDateTime::from_utc_timestamp(now.as_second()),
+                        )]),
                     },
                 ],
                 component_ids: Vec::new(),
@@ -1090,12 +1222,11 @@ impl GroupwareWriter<'_> {
         if !stable {
             return None;
         }
-        match assert_unique_uid(
-            self.resources,
-            &self.ctx.access_token,
-            self.ctx.account_id,
+        match self.resources.assert_unique_event_uid(
             self.target.container_id,
-            Some(uid),
+            uid,
+            EventViewer::of(&self.ctx.access_token, self.ctx.account_id),
+            None,
         ) {
             Err(EventWriteError::UidConflict { document_id, .. }) if view.shows(document_id) => {
                 Some(document_id)

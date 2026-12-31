@@ -1,7 +1,7 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
- * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
+ * SPDX-License-Identifier: AGPL-3.0-only
  */
 
 use super::{
@@ -68,7 +68,10 @@ pub(super) async fn set_acl(
     let Some(archive) = read_container(server, account_id, kind, document_id).await? else {
         return Ok(Err(FolderWriteError::NotFound.into()));
     };
-    let changed_by = access_token.changed_by();
+    let changed_by = server
+        .charged_to(access_token.changed_by(), account_id)
+        .await
+        .caused_by(trc::location!())?;
     let mut batch = BatchBuilder::new();
     match kind {
         WritableFolder::Mailbox => {
@@ -215,7 +218,7 @@ async fn validate_grants(
         }));
     }
     // SPDX-SnippetBegin
-    // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+    // SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
     // SPDX-License-Identifier: LicenseRef-SEL
     #[cfg(feature = "enterprise")]
     let mut owner_tenant_id = None;
@@ -233,7 +236,7 @@ async fn validate_grants(
             return Ok(Err(AclWriteError::InvalidGrantee(grant.account_id)));
         };
         // SPDX-SnippetBegin
-        // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+        // SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
         // SPDX-License-Identifier: LicenseRef-SEL
         #[cfg(feature = "enterprise")]
         {

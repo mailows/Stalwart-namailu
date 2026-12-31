@@ -1,7 +1,7 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
- * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
+ * SPDX-License-Identifier: AGPL-3.0-only
  */
 
 use std::io::Write;
@@ -318,9 +318,7 @@ pub const ERROR_CONTENT_TYPE: &str = "text/html";
 pub const PENDING_PERIOD_MS: u32 = 30000;
 pub const EXPIRATION_CONNECT_MS: u32 = 300000;
 pub const EXPIRATION_MS: u32 = 900000;
-pub const NOTIFICATION_WAIT_MS: u32 = 300000;
-pub const COOKIE_CONTEXT: &str = "MapiContext";
-pub const COOKIE_SEQUENCE: &str = "MapiSequence";
+pub const NOTIFICATION_WAIT_MS: u32 = 25000;
 
 pub mod header {
     pub const REQUEST_TYPE: &str = "X-RequestType";

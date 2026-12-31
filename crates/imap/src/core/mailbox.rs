@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
  * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
  */
@@ -798,7 +798,7 @@ impl AccountView {
                 }
             }
             for entry in previous {
-                if self.entry_by_name(&entry.name).is_none() {
+                if self.entry_by_exact_name(&entry.name).is_none() {
                     changes.deleted.push(entry.into_change(account_id));
                 }
             }

@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
  * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
  */
@@ -28,6 +28,11 @@ impl MetadataContainers {
             .ok()
             .and_then(|position| self.containers.get(position))
             .map(|(_, container)| container)
+    }
+
+    pub fn stored_len(&self, document_id: u32) -> u64 {
+        self.get(document_id)
+            .map_or(0, |container| u64::from(container.stored_len()))
     }
 
     pub fn iter(&self) -> impl Iterator<Item = (u32, &MetadataBuf)> {

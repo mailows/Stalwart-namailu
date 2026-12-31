@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
  * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
  */
@@ -7,7 +7,7 @@
 use crate::{Store, registry::bootstrap::Bootstrap};
 use registry::schema::structs::DataStore;
 // SPDX-SnippetBegin
-// SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+// SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
 // SPDX-License-Identifier: LicenseRef-SEL
 #[cfg(feature = "enterprise")]
 use registry::schema::{
@@ -19,11 +19,11 @@ use registry::schema::{
 #[allow(unreachable_patterns)]
 impl Store {
     pub fn report_cluster(&self, bp: &mut Bootstrap) {
-        #[cfg(feature = "foundation")]
+        #[cfg(feature = "foundationdb")]
         if let Store::FoundationDb(store) = self {
             store.report_opened(bp);
         }
-        #[cfg(not(feature = "foundation"))]
+        #[cfg(not(feature = "foundationdb"))]
         let _ = bp;
     }
 
@@ -32,7 +32,7 @@ impl Store {
         match config {
             #[cfg(feature = "rocks")]
             DataStore::RocksDb(store) => crate::backend::rocksdb::RocksDbStore::open(store).await,
-            #[cfg(feature = "foundation")]
+            #[cfg(feature = "foundationdb")]
             DataStore::FoundationDb(store) => {
                 crate::backend::foundationdb::FdbStore::open(store).await
             }
@@ -49,14 +49,14 @@ impl Store {
     }
 
     // SPDX-SnippetBegin
-    // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+    // SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
     // SPDX-License-Identifier: LicenseRef-SEL
     #[cfg(feature = "enterprise")]
     pub async fn build_tracing(bp: &mut Bootstrap) -> Option<Self> {
         let result = match bp.setting_infallible::<TracingStore>().await {
             TracingStore::Disabled => Ok(None),
             TracingStore::Default => Ok(Some(bp.data_store.clone())),
-            #[cfg(feature = "foundation")]
+            #[cfg(feature = "foundationdb")]
             TracingStore::FoundationDb(store) => {
                 crate::backend::foundationdb::FdbStore::open_shared(
                     store,
@@ -91,7 +91,7 @@ impl Store {
         let result = match bp.setting_infallible::<MetricsStore>().await {
             MetricsStore::Disabled => Ok(None),
             MetricsStore::Default => Ok(Some(bp.data_store.clone())),
-            #[cfg(feature = "foundation")]
+            #[cfg(feature = "foundationdb")]
             MetricsStore::FoundationDb(store) => {
                 crate::backend::foundationdb::FdbStore::open_shared(
                     store,

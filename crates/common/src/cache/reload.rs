@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
  * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
  */
@@ -77,10 +77,12 @@ impl Server {
                 let mut certificates = AHashMap::new();
                 parse_certificates(&mut bootstrap, &mut certificates, &mut Default::default())
                     .await;
-                self.inner
-                    .data
-                    .tls_certificates
-                    .store(Arc::new(certificates));
+                if !bootstrap.has_fatal_errors {
+                    self.inner
+                        .data
+                        .tls_certificates
+                        .store(Arc::new(certificates));
+                }
             }
             ObjectType::MemoryLookupKey
             | ObjectType::MemoryLookupKeyValue
@@ -109,7 +111,7 @@ impl Server {
                 // Load stores
                 let directory = Directories::build(&mut bootstrap).await;
                 // SPDX-SnippetBegin
-                // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+                // SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
                 // SPDX-License-Identifier: LicenseRef-SEL
                 #[cfg(feature = "enterprise")]
                 let (metrics, tracing) = if self.core.is_enterprise_edition() {
@@ -135,7 +137,7 @@ impl Server {
                     blob: storage.blob.clone(),
                     search: storage.search.clone(),
                     // SPDX-SnippetBegin
-                    // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+                    // SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
                     // SPDX-License-Identifier: LicenseRef-SEL
                     #[cfg(feature = "enterprise")]
                     metrics,
@@ -167,12 +169,22 @@ impl Server {
 
                         if bootstrap.errors.is_empty() {
                             // Update core
-                            self.inner.shared_core.store(core.into());
+                            let core = Arc::<Core>::from(core);
+                            let previous_core = self.inner.shared_core.swap(core.clone());
+                            if !previous_core
+                                .network
+                                .security
+                                .has_same_default_roles(&core.network.security)
+                            {
+                                let cache = &self.inner.cache;
+                                cache.access_tokens.clear();
+                                cache.http_auth.retain(|_| false);
+                            }
 
                             // Update tracers
 
                             // SPDX-SnippetBegin
-                            // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+                            // SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
                             // SPDX-License-Identifier: LicenseRef-SEL
                             #[cfg(feature = "enterprise")]
                             tracers.update(self.inner.shared_core.load().is_enterprise_edition());

@@ -1,7 +1,7 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
- * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
+ * SPDX-License-Identifier: AGPL-3.0-only
  */
 
 use super::{WriteFailure, store_failure};
@@ -13,10 +13,14 @@ use calcard::{
     },
 };
 use common::{GroupwareResources, PROD_ID, Server};
-use groupware::{SizeWriter, calendar::write::EventWriteError};
+use exchange_proto::convert::ical::SendState;
+use groupware::{
+    SizeWriter,
+    calendar::{ArchivedCalendarEvent, EVENT_DRAFT, event::writer::EventWriteError},
+};
 use jiff::Timestamp;
 use registry::schema::enums::StorageQuota;
-use smallvec::smallvec;
+use smallvec::SmallVec;
 
 const ICAL_EXTENSION: &str = ".ics";
 const ICAL_VERSION: &str = "2.0";
@@ -31,9 +35,27 @@ pub fn event_failure(err: EventWriteError) -> trc::Result<WriteFailure> {
         | EventWriteError::UnsupportedComponent
         | EventWriteError::ScheduleTagMismatch
         | EventWriteError::UserData(_)
+        | EventWriteError::TooManyAttendees(_)
         | EventWriteError::TooManyRecipients
+        | EventWriteError::Refused(_)
         | EventWriteError::Scheduling(..) => Ok(WriteFailure::Invalid),
         EventWriteError::Store(err) => store_failure(err),
+    }
+}
+
+pub fn event_send_state(event: &ArchivedCalendarEvent) -> SendState {
+    if event.schedule_tag.is_some() {
+        SendState::Sent
+    } else {
+        event_flags_send_state(event.flags.to_native())
+    }
+}
+
+pub fn event_flags_send_state(flags: u16) -> SendState {
+    if flags & EVENT_DRAFT != 0 {
+        SendState::Draft
+    } else {
+        SendState::Unrecorded
     }
 }
 
@@ -86,14 +108,14 @@ fn skeleton(
     let text = |name, value: &str| ICalendarEntry {
         name,
         params: Vec::new(),
-        values: smallvec![ICalendarValue::Text(value.to_string())],
+        values: SmallVec::from([ICalendarValue::Text(value.to_string())]),
     };
     let stamp = |name| ICalendarEntry {
         name,
         params: Vec::new(),
-        values: smallvec![ICalendarValue::PartialDateTime(
-            PartialDateTime::from_utc_timestamp(now.as_second())
-        )],
+        values: SmallVec::from([ICalendarValue::PartialDateTime(
+            PartialDateTime::from_utc_timestamp(now.as_second()),
+        )]),
     };
     let mut entries = Vec::with_capacity(2 + times.len());
     entries.push(text(ICalendarProperty::Uid, uid));
@@ -125,7 +147,7 @@ pub fn set_event_uid(ical: &mut ICalendar, uid: &str) {
             ICalendarComponentType::VEvent | ICalendarComponentType::VTodo
         )
     }) {
-        let values = smallvec![ICalendarValue::Text(uid.to_string())];
+        let values = SmallVec::from([ICalendarValue::Text(uid.to_string())]);
         match component
             .entries
             .iter_mut()

@@ -1,7 +1,7 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
- * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
+ * SPDX-License-Identifier: AGPL-3.0-only
  */
 
 use super::scan::{Admission, Cursor, MAX_EVENTS_PER_BATCH, ScanEvent, ScanInput, Scope};
@@ -53,8 +53,8 @@ pub(crate) struct Watch {
     pub mail: bool,
 }
 
-pub(crate) type Watches = SmallVec<[Watch; 1]>;
-pub(crate) type Cursors = SmallVec<[Cursor; 1]>;
+pub(crate) type Watches = SmallVec<Watch, 1>;
+pub(crate) type Cursors = SmallVec<Cursor, 1>;
 
 struct SubscriptionState {
     seq: u64,

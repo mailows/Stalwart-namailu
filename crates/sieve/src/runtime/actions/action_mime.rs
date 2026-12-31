@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
  * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
  */
@@ -248,12 +248,19 @@ impl<'x> Context<'x> {
         message.extend_from_slice(boundary.as_bytes());
         message.extend_from_slice(b"--\r\n");
 
-        if !self.arena.charge(message.len()) {
+        let replaced_texts = self.arena.take_uncharged_text_bytes();
+        let charge = if self.is_enclosed {
+            message.len().saturating_add(replaced_texts)
+        } else {
+            message.len()
+        };
+        if !self.arena.charge(charge) {
             return Err(RuntimeError::MemoryLimitReached);
         }
         let message = MessageParser::new()
             .parse_owned(message)
             .unwrap_or_default();
+        self.is_enclosed = true;
         self.message_size = message.raw().len();
         self.message = self.arena.keep_message(message);
         self.edits = Edits::default();

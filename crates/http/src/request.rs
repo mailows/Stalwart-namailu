@@ -1,12 +1,18 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
  * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
  */
 
+#[cfg(feature = "enterprise")]
+use crate::run_to_end::RunToEnd;
 use crate::{
     HttpSessionManager,
     api::{AuthChallenge, ManagementApi, ToManageHttpResponse},
+    assets::{
+        BOOKING_PAGE, LOGIN_PAGE, POLL_PAGE, RSVP_PAGE, ui_asset, visitor_page,
+        visitor_page_with_status,
+    },
     auth::{
         authenticate::{Authenticator, HttpAuthenticated, HttpHeaders},
         oauth::{
@@ -20,13 +26,17 @@ use crate::{
             token::TokenHandler,
         },
     },
+    branding::BrandingHandler,
+    calendar_feed::{CalendarFeedHandler, logged_url},
     form::FormHandler,
     is_exchange_enabled,
-    stream::InFlightStream,
+    legacy_rsvp::legacy_rsvp_url,
+    stream::{DisconnectHold, InFlightStream},
+    web_key::{WebKeyDirectory, WebKeyRequest},
 };
 use common::{
     BuildServer, Inner, KV_ACME, Server,
-    auth::oauth::{client::RequestOrigin, scope::OAuthScopes},
+    auth::oauth::{client::RequestOrigin, pages::PAGES_CLIENT_PATH, scope::OAuthScopes},
     config::telemetry::PrometheusAuth,
     ipc::PushEvent,
     manager::{
@@ -64,9 +74,10 @@ use jmap::{
     api::{
         ToJmapHttpResponse,
         auth::JmapAuthorization,
+        budget::ReserveParse,
         event_source::EventSourceHandler,
         request::RequestHandler,
-        session::{SessionHandler, allowed_capabilities},
+        session::{OAuthCapabilities, SessionHandler},
     },
     blob::{
         download::{BlobDownload, RangedContents},
@@ -76,54 +87,32 @@ use jmap::{
 };
 use jmap_proto::request::{Request, capability::Session};
 // SPDX-SnippetBegin
-// SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+// SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
 // SPDX-License-Identifier: LicenseRef-SEL
 #[cfg(feature = "enterprise")]
-use scim::request::ScimRequestHandler;
+use scim::request::{ScimRequest, ScimRequestHandler};
 // SPDX-SnippetEnd
 use percent_encoding::percent_decode_str;
 use registry::schema::enums::Permission;
-use std::{str::FromStr, sync::Arc};
+use scheduling::api::SchedulingApi;
+use std::{str::FromStr, sync::Arc, time::Instant};
 use store::dispatch::lookup::KeyValue;
 use telemetry::prometheus::negotiate::negotiate;
 use trc::SecurityEvent;
 use types::{blob::BlobId, id::Id};
+use utils::url_params::UrlParams;
 
-static RSVP_PAGE: &[u8] = include_bytes!(concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/../../resources/html-templates/calendar-rsvp.html.min.gz"
-));
-
-static LOGIN_PAGE: &[u8] = include_bytes!(concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/../../resources/html-templates/login.html.min.gz"
-));
-
-const UI_CSS: &[u8] = include_bytes!(concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/../../resources/html-templates/ui.css.min.gz"
-));
-
-const UI_JS: &[u8] = include_bytes!(concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/../../resources/html-templates/ui.js.min.gz"
-));
-
-const UI_ASSET_PREFIX: &str = concat!(
-    "ui-",
-    include_str!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../resources/html-templates/ui.hash"
-    ))
+const UPLOAD_OWN_ACCOUNT_ONLY: &str = concat!(
+    "Files can only be uploaded to your own account. ",
+    "Upload to your account and use the returned blobId in the shared account."
 );
-
-const _: () = assert!(UI_ASSET_PREFIX.len() == "ui-".len() + 12);
 
 pub trait ParseHttp: Sync + Send {
     fn parse_http_request(
         &self,
         req: HttpRequest,
         session: HttpSessionData,
+        disconnect: &DisconnectHold,
     ) -> impl Future<Output = trc::Result<HttpResponse>> + Send;
 
     fn ban_scanned_path(
@@ -138,6 +127,7 @@ impl ParseHttp for Server {
         &self,
         mut req: HttpRequest,
         session: HttpSessionData,
+        disconnect: &DisconnectHold,
     ) -> trc::Result<HttpResponse> {
         let mut path = req.uri().path().split('/');
         path.next();
@@ -191,14 +181,17 @@ impl ParseHttp for Server {
                         .await
                         .ok_or_else(|| trc::LimitEvent::SizeRequest.into_err())?;
 
+                        let mut reservation = self.memory_reservation(MemoryClass::Read);
+                        let kept = reservation.reserve_parse(&bytes)?;
                         let mut request = Request::parse(
                             &bytes,
                             self.core.jmap.request_max_calls,
                             self.core.jmap.request_max_size,
                         )?;
-                        request.using = allowed_capabilities(&access_token, request.using);
+                        reservation.shrink_to(kept);
+                        request.using = access_token.allowed_capabilities(request.using);
+                        let _held = request.has_writes().then(|| disconnect.hold());
 
-                        let mut reservation = self.memory_reservation(MemoryClass::Read);
                         return Ok(self
                             .handle_jmap_request(request, &access_token, &session, &mut reservation)
                             .await
@@ -292,19 +285,29 @@ impl ParseHttp for Server {
                             access_token.assert_allows_oauth_scopes(OAuthScopes::INTEROPERABLE)?;
 
                         if let Some(account_id) = path.next().and_then(|p| Id::from_str(p).ok()) {
-                            access_token.assert_is_member(account_id)?;
+                            access_token
+                                .assert_is_member(account_id)
+                                .map_err(|err| err.details(UPLOAD_OWN_ACCOUNT_ONLY))?;
 
-                            return match fetch_body(
-                                &mut req,
+                            let max_size =
                                 if !access_token.has_permission(Permission::UnlimitedUploads) {
                                     self.core.jmap.upload_max_size
                                 } else {
                                     0
-                                },
-                                session.session_id,
-                            )
-                            .await
+                                };
+                            if let Some(declared) = req
+                                .body()
+                                .size_hint()
+                                .exact()
+                                .filter(|&declared| max_size != 0 && declared > max_size as u64)
                             {
+                                return Err(trc::LimitEvent::SizeUpload
+                                    .into_err()
+                                    .ctx(trc::Key::Size, declared)
+                                    .ctx(trc::Key::Limit, max_size));
+                            }
+
+                            return match fetch_body(&mut req, max_size, session.session_id).await {
                                 Some(bytes) => Ok(self
                                     .blob_upload(
                                         account_id,
@@ -344,9 +347,20 @@ impl ParseHttp for Server {
                         } = self.authenticate_headers(&req, &session).await?;
                         let access_token =
                             access_token.assert_allows_oauth_scopes(OAuthScopes::INTEROPERABLE)?;
+                        let token_expiry = access_token.token_scope().map(|_| {
+                            req.authorization()
+                                .and_then(|(_, token)| self.inner.cache.http_auth.expiry(token))
+                                .unwrap_or_else(Instant::now)
+                        });
 
                         return self
-                            .upgrade_websocket_connection(req, access_token, epoch, session)
+                            .upgrade_websocket_connection(
+                                req,
+                                access_token,
+                                epoch,
+                                token_expiry,
+                                session,
+                            )
                             .await;
                     }
                     ("session", &Method::GET) => {
@@ -514,6 +528,18 @@ impl ParseHttp for Server {
                     .with_sandbox_policy()
                     .with_cors_unrestricted());
                 }
+                ("openpgpkey", &Method::GET | &Method::HEAD) => {
+                    self.is_http_anonymous_request_allowed(session.remote_ip)
+                        .await?;
+
+                    return self
+                        .handle_web_key_request(WebKeyRequest::parse(
+                            path,
+                            req.uri().query(),
+                            req.headers(),
+                        ))
+                        .await;
+                }
                 ("mail-v1.xml", &Method::GET) => {
                     // Limit anonymous requests
                     self.is_http_anonymous_request_allowed(session.remote_ip)
@@ -609,11 +635,11 @@ impl ParseHttp for Server {
                 _ => (),
             },
             // SPDX-SnippetBegin
-            // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+            // SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
             // SPDX-License-Identifier: LicenseRef-SEL
             #[cfg(feature = "enterprise")]
             "scim" => {
-                let (_in_flight, access_token) = if req.authorization().is_some() {
+                let (in_flight, access_token) = if req.authorization().is_some() {
                     match self.authenticate_headers(&req, &session).await {
                         Ok(auth) => (auth.in_flight, Some(auth.access_token)),
                         Err(err) => {
@@ -631,7 +657,18 @@ impl ParseHttp for Server {
                     (None, None)
                 };
 
-                return Ok(Box::pin(self.handle_scim_request(req, session, access_token)).await);
+                if !req.is_scim_write() {
+                    return Ok(
+                        Box::pin(self.handle_scim_request(req, session, access_token)).await,
+                    );
+                }
+
+                let server = self.clone();
+                return Ok(RunToEnd::new(async move {
+                    let _in_flight = in_flight;
+                    server.handle_scim_request(req, session, access_token).await
+                })
+                .await);
             }
             // SPDX-SnippetEnd
             "api" => {
@@ -669,37 +706,33 @@ impl ParseHttp for Server {
                         .map(|resource| resource.into_http_response().with_sandbox_policy());
                 }
             }
-            "calendar" => {
-                // Limit anonymous requests
+            "calendar" if req.method() == Method::GET && path.clone().next() == Some("rsvp") => {
                 self.is_http_anonymous_request_allowed(session.remote_ip)
                     .await?;
-
-                if self.core.groupware.itip_http_rsvp_url.is_some()
-                    && req.method() == Method::GET
-                    && path.next().unwrap_or_default() == "rsvp"
+                let params = UrlParams::new(req.uri().query());
+                if let Some(location) =
+                    legacy_rsvp_url(self, params.get("i").unwrap_or_default(), params.get("m"))
                 {
-                    // SPDX-SnippetBegin
-                    // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
-                    // SPDX-License-Identifier: LicenseRef-SEL
-                    #[cfg(feature = "enterprise")]
-                    if let Some(page) = self
-                        .core
-                        .enterprise
-                        .as_ref()
-                        .and_then(|e| e.template_scheduling_web.as_ref())
-                    {
-                        return Ok(HttpResponse::new(StatusCode::OK)
-                            .with_content_type("text/html; charset=utf-8")
-                            .with_text_body(page.to_string())
-                            .with_no_store());
-                    }
-                    // SPDX-SnippetEnd
-
-                    return Ok(HttpResponse::new(StatusCode::OK)
-                        .with_content_type("text/html; charset=utf-8")
-                        .with_header(CONTENT_ENCODING, "gzip")
-                        .with_binary_body(RSVP_PAGE)
+                    return Ok(HttpResponse::new(StatusCode::SEE_OTHER)
+                        .with_header(header::LOCATION, location)
+                        .with_header(header::REFERRER_POLICY, "no-referrer")
                         .with_no_store());
+                }
+            }
+            "calfeed" if matches!(req.method(), &Method::GET | &Method::HEAD) => {
+                self.is_http_anonymous_request_allowed(session.remote_ip)
+                    .await?;
+                let file_name = path
+                    .next()
+                    .filter(|_| path.next().is_none())
+                    .unwrap_or_default();
+                return Box::pin(self.handle_calendar_feed(&req, file_name)).await;
+            }
+            "rsvp" if req.method() == Method::GET => {
+                self.is_http_anonymous_request_allowed(session.remote_ip)
+                    .await?;
+                if self.core.groupware.itip_http_rsvp_url.is_some() {
+                    return Ok(visitor_page(RSVP_PAGE));
                 }
             }
             segment
@@ -788,6 +821,29 @@ impl ParseHttp for Server {
                         });
                 }
             }
+            "branding" if req.method() == Method::GET => {
+                self.is_http_anonymous_request_allowed(session.remote_ip)
+                    .await?;
+
+                match path.next() {
+                    None | Some("") => {
+                        return self.handle_branding_request(&req).await;
+                    }
+                    // SPDX-SnippetBegin
+                    // SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
+                    // SPDX-License-Identifier: LicenseRef-SEL
+                    #[cfg(feature = "enterprise")]
+                    Some("image") => {
+                        if let (Some(key), Some(field), Some(hash), None) =
+                            (path.next(), path.next(), path.next(), path.next())
+                        {
+                            return self.handle_branding_image(key, field, hash).await;
+                        }
+                    }
+                    // SPDX-SnippetEnd
+                    _ => (),
+                }
+            }
             "robots.txt" => {
                 // Limit anonymous requests
                 self.is_http_anonymous_request_allowed(session.remote_ip)
@@ -832,9 +888,17 @@ impl ParseHttp for Server {
                             self.is_http_anonymous_request_allowed(session.remote_ip)
                                 .await?;
                         } else if !prometheus.auth.is_authorized(req.authorization_basic()) {
-                            return Err(trc::AuthEvent::Failed
+                            let (event, details) = if req.authorization().is_some() {
+                                (trc::AuthEvent::Failed, "Invalid credentials.")
+                            } else {
+                                (
+                                    trc::AuthEvent::CredentialsRequired,
+                                    "Missing Authorization header.",
+                                )
+                            };
+                            return Err(event
                                 .into_err()
-                                .details("Invalid or missing credentials.")
+                                .details(details)
                                 .caused_by(trc::location!()));
                         }
 
@@ -854,42 +918,14 @@ impl ParseHttp for Server {
                 _ => (),
             },
             // SPDX-SnippetBegin
-            // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+            // SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
             // SPDX-License-Identifier: LicenseRef-SEL
             #[cfg(feature = "enterprise")]
             "logo" if self.is_enterprise_edition() => {
-                let domain_hint = req
-                    .uri()
-                    .query()
-                    .and_then(|q| {
-                        form_urlencoded::parse(q.as_bytes())
-                            .find(|(k, v)| k == "domain" && !v.is_empty())
-                            .map(|(_, v)| v)
-                    })
-                    .or_else(|| {
-                        req.headers()
-                            .get(header::HOST)
-                            .and_then(|h| h.to_str().ok())
-                            .map(|h| h.rsplit_once(':').map_or(h, |(h, _)| h))
-                            .map(std::borrow::Cow::Borrowed)
-                    });
-                match self
-                    .logo_resource(domain_hint.as_deref().unwrap_or_default())
-                    .await
-                {
-                    Ok(Some(resource)) => {
-                        return Ok(resource
-                            .into_http_response()
-                            .with_image_sandbox_policy()
-                            .with_content_disposition("inline; filename=\"logo\""));
-                    }
-                    Ok(None) => {
-                        return Err(trc::ResourceEvent::NotFound.into_err());
-                    }
-                    Err(err) => {
-                        trc::error!(err.span_id(session.session_id));
-                    }
-                }
+                self.is_http_anonymous_request_allowed(session.remote_ip)
+                    .await?;
+
+                return self.handle_logo_request(&req).await;
             }
             // SPDX-SnippetEnd
             "form" => {
@@ -912,12 +948,48 @@ impl ParseHttp for Server {
                     }
                 }
             }
+            "book" if req.method() == Method::GET => {
+                if req.uri().path() == PAGES_CLIENT_PATH {
+                    return Ok(
+                        match self
+                            .pages_client_document(request_origin(&req, &session))
+                            .await?
+                        {
+                            Some(body) => HttpResponse::new(StatusCode::OK)
+                                .with_content_type("application/json")
+                                .with_no_store()
+                                .with_binary_body(body),
+                            None => HttpResponse::new(StatusCode::NOT_FOUND),
+                        },
+                    );
+                }
+                return Ok(visitor_page(BOOKING_PAGE));
+            }
+            "poll" if req.method() == Method::GET => {
+                return Ok(visitor_page(POLL_PAGE));
+            }
+            "video" if req.method() == Method::GET => {
+                self.is_http_anonymous_request_allowed(session.remote_ip)
+                    .await?;
+                let target = match path.next().filter(|token| !token.is_empty()) {
+                    Some(token) => self.video_redirect(session.remote_ip, token).await,
+                    None => None,
+                };
+                return Ok(match target {
+                    Some(target) => HttpResponse::new(StatusCode::FOUND)
+                        .with_header(header::LOCATION, target)
+                        .with_header(header::REFERRER_POLICY, "no-referrer")
+                        .with_no_store(),
+                    None => visitor_page_with_status(StatusCode::NOT_FOUND, BOOKING_PAGE),
+                });
+            }
             "login" | "device" => {
                 return Ok(HttpResponse::new(StatusCode::OK)
                     .with_content_type("text/html; charset=utf-8")
                     .with_header(CONTENT_ENCODING, "gzip")
                     .with_header(X_FRAME_OPTIONS, "DENY")
                     .with_header(CONTENT_SECURITY_POLICY, "frame-ancestors 'none'")
+                    .with_no_store()
                     .with_binary_body(LOGIN_PAGE));
             }
             external => {
@@ -953,22 +1025,8 @@ impl ParseHttp for Server {
                     .await;
                 }
                 if path.next().is_none() {
-                    if let Some((content_type, body)) = external
-                        .strip_prefix(UI_ASSET_PREFIX)
-                        .and_then(|extension| {
-                            hashify::map!(
-                                extension.as_bytes(),
-                                (&'static str, &'static [u8]),
-                                ".css" => ("text/css; charset=utf-8", UI_CSS),
-                                ".js" => ("text/javascript; charset=utf-8", UI_JS),
-                            )
-                        })
-                    {
-                        return Ok(HttpResponse::new(StatusCode::OK)
-                            .with_content_type(*content_type)
-                            .with_header(CONTENT_ENCODING, "gzip")
-                            .with_immutable_cache()
-                            .with_binary_body(*body));
+                    if let Some(response) = ui_asset(external) {
+                        return Ok(response);
                     } else if !external.is_empty() {
                         if !self.inner.data.applications.has_prefix(external)
                             && self.ban_scanned_path(&req, &session).await?
@@ -1009,7 +1067,11 @@ impl ParseHttp for Server {
                     )
                     .await?
                 {
-                    let response = resource.resource.into_http_response();
+                    let response = resource
+                        .resource
+                        .into_http_response()
+                        .with_header(X_FRAME_OPTIONS, "DENY")
+                        .with_header(CONTENT_SECURITY_POLICY, "frame-ancestors 'none'");
                     return Ok(if !resource.no_cache {
                         response.with_immutable_cache()
                     } else {
@@ -1030,11 +1092,7 @@ impl ParseHttp for Server {
         req: &HttpRequest,
         session: &HttpSessionData,
     ) -> trc::Result<bool> {
-        if req
-            .headers()
-            .get("sec-fetch-site")
-            .is_some_and(|site| hashify::set!(site.as_bytes(), "cross-site", "same-site"))
-        {
+        if req.is_cross_origin() {
             return Ok(false);
         }
         let path = req.uri().path();
@@ -1058,12 +1116,18 @@ async fn handle_session<T: SessionStream>(inner: Arc<Inner>, session: SessionDat
     #[cfg(not(feature = "exchange"))]
     let title_case_headers = false;
 
+    let disconnect = &DisconnectHold::default();
+
     if let Err(http_err) = http1::Builder::new()
         .timer(TokioTimer::new())
         .keep_alive(true)
         .title_case_headers(title_case_headers)
         .serve_connection(
-            TokioIo::new(InFlightStream::new(session.stream, session.in_flight)),
+            TokioIo::new(InFlightStream::new(
+                session.stream,
+                session.in_flight,
+                disconnect.clone(),
+            )),
             service_fn(|req: hyper::Request<body::Incoming>| {
                 let instance = session.instance.clone();
                 let inner = inner.clone();
@@ -1085,7 +1149,7 @@ async fn handle_session<T: SessionStream>(inner: Arc<Inner>, session: SessionDat
                                 trc::event!(
                                     Http(trc::HttpEvent::RequestUrl),
                                     SpanId = session.session_id,
-                                    Url = req.uri().to_compact_string(),
+                                    Url = logged_url(req.uri()),
                                 );
 
                                 session.remote_ip
@@ -1095,7 +1159,7 @@ async fn handle_session<T: SessionStream>(inner: Arc<Inner>, session: SessionDat
                                     Http(trc::HttpEvent::RequestUrl),
                                     SpanId = session.session_id,
                                     RemoteIp = forwarded_for,
-                                    Url = req.uri().to_compact_string(),
+                                    Url = logged_url(req.uri()),
                                 );
 
                                 forwarded_for
@@ -1104,7 +1168,7 @@ async fn handle_session<T: SessionStream>(inner: Arc<Inner>, session: SessionDat
                                 trc::event!(
                                     Http(trc::HttpEvent::RequestUrl),
                                     SpanId = session.session_id,
-                                    Url = req.uri().to_compact_string(),
+                                    Url = logged_url(req.uri()),
                                 );
 
                                 session.remote_ip
@@ -1157,6 +1221,7 @@ async fn handle_session<T: SessionStream>(inner: Arc<Inner>, session: SessionDat
                                     is_tls,
                                     session_id: session.session_id,
                                 },
+                                disconnect,
                             )
                             .await
                         {
@@ -1228,7 +1293,7 @@ async fn handle_session<T: SessionStream>(inner: Arc<Inner>, session: SessionDat
         .await
         && !http_err.is_timeout()
     {
-        if http_err.is_parse() {
+        if http_err.is_parse() && !http_err.is_parse_too_large() {
             let server = inner.build_server();
             if server.core.network.http.remote_ip_source.is_peer() {
                 match server.is_scanner_fail2banned(session.remote_ip).await {

@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
  * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
  */
@@ -12,6 +12,7 @@ use crate::{
     types::error::PatchError,
 };
 use std::{fmt::Display, net::Ipv4Addr, str::FromStr};
+use utils::text::CowStr;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(transparent)]
@@ -60,7 +61,7 @@ impl<'de> serde::Deserialize<'de> for IpAddr {
     where
         D: serde::Deserializer<'de>,
     {
-        IpAddr::from_str(<&str>::deserialize(deserializer)?)
+        IpAddr::from_str(&CowStr::deserialize(deserializer)?.0)
             .map_err(|_| serde::de::Error::custom("invalid IpAddr"))
     }
 }

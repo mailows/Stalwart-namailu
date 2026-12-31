@@ -1,7 +1,7 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
- * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
+ * SPDX-License-Identifier: AGPL-3.0-only
  */
 
 use super::{
@@ -17,7 +17,7 @@ use crate::{
 };
 use std::borrow::Cow;
 
-enum_set!(pub struct UserConfigurationProperties(UserConfigurationProperty) list "UserConfigurationProperties");
+enum_set!(pub struct UserConfigurationProperties(UserConfigurationProperty) list known);
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct UserConfigurationName<'a> {

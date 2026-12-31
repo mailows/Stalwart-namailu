@@ -1,7 +1,7 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
- * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
+ * SPDX-License-Identifier: AGPL-3.0-only
  */
 
 use super::{
@@ -10,9 +10,12 @@ use super::{
     fai::holds_normal_fai_rows,
     import::ImportSave,
     load::{MAX_DECODED, convert_error},
+    meeting_counter::proposes_time,
+    meeting_decline::Representing,
+    meeting_forward::prepare_forward,
     object_row::{
-        carried_properties, carry_message_class, carry_resend, category_names, encode_key,
-        encode_property, flag_status_key, is_carried, is_carried_value, is_category,
+        CODE_PAGE_KEY, carried_properties, carry_message_class, carry_resend, category_names,
+        encode_key, encode_property, flag_status_key, is_carried, is_carried_value, is_category,
         is_flag_complete, push_native_body, resend_key, set_resend,
     },
     recipient_order::push_recipient_order,
@@ -21,7 +24,7 @@ use super::{
 use crate::{
     cache::ExchangeCacheFetch,
     eas::{convert::flag::LastVerb, folder_sync::MAX_STATE_ATTEMPTS},
-    folders::{FolderNode, SpecialFolder},
+    folders::{ContainerClass, FolderNode, SpecialFolder},
     groupware_write::new_event,
     identity::org_dn,
     mail::{AccountCategories, CategoryOutcome, CommitOutcome, FlagEdit, FlagOutcome, MailEdits},
@@ -30,7 +33,7 @@ use crate::{
             access::ItemWrite,
             execute::{RopContext, RopError, RopResult},
             resolve::DirectoryResolver,
-            staged::{EmbeddedDiscard, RowBaseline, Touched, TouchedFlags},
+            staged::{EmbeddedDiscard, ImportResolution, RowBaseline, Touched, TouchedFlags},
             state::MessageObject,
             store::StoreGuids,
         },
@@ -46,7 +49,8 @@ use crate::{
         },
     },
 };
-use calcard::icalendar::ICalendarMethod;
+use calcard::icalendar::{ICalendar, ICalendarMethod};
+use common::Server;
 use email::{
     cache::email::MessageCacheAccess,
     mailbox::JUNK_ID,
@@ -56,8 +60,11 @@ use exchange_proto::{
     convert::{
         RECEIVED_REPRESENTING_IDS,
         context::{BodyPreference, ConvertOptions, StoreIds, TnefPolicy},
-        ical::{MeetingMessage, invited_address, meeting_to_itip, meeting_uid},
-        mime::{CalendarPart, derive_envelope_props, message_to_mime},
+        ical::{
+            MeetingMessage, invited_address, meeting_instance_date, meeting_names_occurrence,
+            meeting_occurrence, meeting_to_itip, meeting_uid,
+        },
+        mime::{CalendarPart, derive_envelope_props, message_to_mime, original_subject},
         model::{MessageContent, PropBag as ContentBag},
         tags::message_flags,
     },
@@ -68,7 +75,7 @@ use exchange_proto::{
         rop::{DecodedRop, requests::SaveChangesMessage, responses::SaveChangesMessageResponse},
     },
 };
-use groupware::{cache::GroupwareCache, calendar::CalendarEventContent};
+use groupware::calendar::CalendarEventContent;
 use jiff::Timestamp;
 use mail_parser::{Message, MessageParser};
 use smallvec::SmallVec;
@@ -76,7 +83,7 @@ use std::{borrow::Cow, str, sync::Arc};
 use store::write::{BatchBuilder, PendingId};
 use trc::{AddContext, EventType, LimitEvent};
 use types::{
-    collection::{Collection, SyncCollection},
+    collection::Collection,
     field::CalendarEventField,
     keyword::{ANSWERED, DRAFT, FLAGGED, FORWARDED, Keyword, SEEN},
     type_state::DataType,
@@ -84,7 +91,9 @@ use types::{
 
 const FORCE_SAVE: u8 = 0x04;
 const VERB_KEY: PropKeyRef<'static> = PropKeyRef::Tag(tags::LAST_VERB_EXECUTED.id());
+const CLASS_KEY: PropKeyRef<'static> = PropKeyRef::Tag(tags::MESSAGE_CLASS.id());
 const REFERENCES_KEY: PropKeyRef<'static> = PropKeyRef::Tag(tags::INTERNET_REFERENCES.id());
+const SUPPRESS_KEY: PropKeyRef<'static> = PropKeyRef::Tag(tags::AUTO_RESPONSE_SUPPRESS.id());
 
 pub(super) fn meeting_message(content: &MessageContent) -> Option<MeetingMessage> {
     match content
@@ -103,6 +112,8 @@ pub(super) struct Saved {
     pub origin: Option<u64>,
     pub row: RowBaseline,
     pub change: Option<u64>,
+    pub restored: bool,
+    pub unchanged: bool,
 }
 
 pub(in crate::mapi::emsmdb) struct Created {
@@ -127,11 +138,29 @@ pub enum SaveMode {
 }
 
 #[derive(Clone, Copy)]
-pub struct SaveTarget {
+pub enum Delivery<'x> {
+    Save,
+    Submit,
+    Counter(&'x str),
+    Forward(&'x str),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MarkSource {
+    Uploaded,
+    Stored,
+}
+
+#[derive(Clone, Copy)]
+pub struct SaveTarget<'x> {
     pub base: Option<MapiId>,
     pub origin: Option<u64>,
     pub row: RowBaseline,
     pub mode: SaveMode,
+    pub delivery: Delivery<'x>,
+    pub collector: Option<u32>,
+    pub marks: MarkSource,
+    pub unseen: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -159,7 +188,8 @@ impl MailFlags {
             flags.read = Some(value & message_flags::READ != 0);
             flags.draft = Some(value & message_flags::UNSENT != 0);
         }
-        if touched.contains(tags::READ)
+        if flags.read.is_none()
+            && touched.contains(tags::READ)
             && let Some(OwnedPropValue::Bool(read)) =
                 props.get(PropKeyRef::Tag(tags::READ.id()), PropType::Bool)
         {
@@ -240,6 +270,33 @@ enum Resave {
     Replace,
 }
 
+impl<'x> Delivery<'x> {
+    pub fn is_prepared(self) -> bool {
+        self.calendar().is_some()
+    }
+
+    fn content(self, mut content: Arc<MessageContent>) -> Arc<MessageContent> {
+        if let Delivery::Forward(_) = self {
+            prepare_forward(Arc::make_mut(&mut content));
+        }
+        content
+    }
+
+    fn calendar(self) -> Option<CalendarPart<'x>> {
+        match self {
+            Delivery::Save | Delivery::Submit => None,
+            Delivery::Counter(text) => Some(CalendarPart {
+                method: &ICalendarMethod::Counter,
+                text,
+            }),
+            Delivery::Forward(text) => Some(CalendarPart {
+                method: &ICalendarMethod::Request,
+                text,
+            }),
+        }
+    }
+}
+
 impl RopContext<'_, '_> {
     pub async fn save_changes_message(
         &mut self,
@@ -272,7 +329,9 @@ impl RopContext<'_, '_> {
         } else {
             SaveMode::Checked
         };
-        let saved = self.commit_staged(&message, staged_id, mode).await?;
+        let saved = self
+            .commit_staged(&message, staged_id, mode, Delivery::Save)
+            .await?;
         self.respond(
             rop,
             index,
@@ -310,6 +369,7 @@ impl RopContext<'_, '_> {
         message: &MessageObject,
         staged_id: u32,
         mode: SaveMode,
+        delivery: Delivery<'_>,
     ) -> Result<Saved, RopError> {
         if !message.path.is_empty() {
             return Err(RopError::Code(ErrorCode::NOT_SUPPORTED));
@@ -344,6 +404,13 @@ impl RopContext<'_, '_> {
             origin: staged.origin,
             row: staged.row,
             mode,
+            delivery,
+            collector: staged.import.as_deref().map(|import| import.collector),
+            marks: MarkSource::Uploaded,
+            unseen: staged
+                .import
+                .as_deref()
+                .is_some_and(|import| import.resolution == ImportResolution::Merged),
         };
         let import = staged.import.as_deref().map(|import| {
             (
@@ -351,8 +418,10 @@ impl RopContext<'_, '_> {
                 import.resolution,
                 ImportSave {
                     version: import.version.clone(),
+                    source: import.source,
                     item: import.item,
                     stored_change: import.stored_change,
+                    flags: import.flags,
                 },
             )
         });
@@ -378,8 +447,11 @@ impl RopContext<'_, '_> {
                 origin,
                 row: RowBaseline::Untracked,
                 change: None,
+                restored: false,
+                unchanged: false,
             }
         } else if let Some((collector, resolution, import)) = import {
+            let source = import.source;
             let (saved, space) = match self
                 .groupware_folder(message.mailbox_id, message.folder)
                 .await?
@@ -395,9 +467,10 @@ impl RopContext<'_, '_> {
                 ),
                 None => return Err(RopError::Code(ErrorCode::ACCESS_DENIED)),
             };
+            let seen = saved.change.filter(|_| !saved.restored);
+            let (change, given) = resolution.recorded(seen, saved.id);
             let replica = self.store_guids(message.mailbox_id).await?.replica;
-            let (change, given) = resolution.recorded(saved.change, saved.id);
-            self.record_import_change(collector, change, given, (replica, space))?;
+            self.record_import_change(collector, change, given.map(|_| source), (replica, space))?;
             saved
         } else if let Some(folder) = self
             .groupware_folder(message.mailbox_id, message.folder)
@@ -415,7 +488,13 @@ impl RopContext<'_, '_> {
             self.save_email(message, target).await?
         };
         if let Some(staged) = self.staged().message(staged_id) {
+            let acknowledged = staged
+                .import
+                .take()
+                .filter(|_| saved.restored)
+                .map(|import| import.version);
             staged.saved(saved.id);
+            staged.acknowledged = acknowledged;
             staged.origin = saved.origin;
             staged.change = saved.change.or(stored_change);
             staged.row = saved.row;
@@ -429,7 +508,7 @@ impl RopContext<'_, '_> {
     async fn save_email(
         &mut self,
         message: &MessageObject,
-        target: SaveTarget,
+        target: SaveTarget<'_>,
     ) -> Result<Saved, RopError> {
         if !self.types.contains(DataType::Email) {
             return Err(RopError::Code(ErrorCode::ACCESS_DENIED));
@@ -458,7 +537,13 @@ impl RopContext<'_, '_> {
         let folder = MapiId::new(IdSpace::Mailbox, container);
         match target.base {
             None => self
-                .create_mail(message, container, ObjectVersion::Server, None)
+                .create_mail(
+                    message,
+                    container,
+                    ObjectVersion::Server,
+                    None,
+                    target.delivery,
+                )
                 .await
                 .map(|created| (created.id, created.origin, created.row)),
             Some(base) => self.resave_mail(message, container, base, target).await,
@@ -469,6 +554,8 @@ impl RopContext<'_, '_> {
             origin,
             row,
             change: None,
+            restored: false,
+            unchanged: false,
         })
     }
 
@@ -476,8 +563,9 @@ impl RopContext<'_, '_> {
         &mut self,
         message: &MessageObject,
         build: MimeBuild,
+        delivery: Delivery<'_>,
     ) -> Result<Vec<u8>, RopError> {
-        let staged = self.staged_message(message)?.content.clone();
+        let staged = delivery.content(self.staged_message(message)?.content.clone());
         let content = match build {
             MimeBuild::Full => Cow::Borrowed(staged.as_ref()),
             MimeBuild::Envelope => Cow::Owned(MessageContent {
@@ -496,6 +584,8 @@ impl RopContext<'_, '_> {
             message.mailbox_id,
             StoreGuids::new(store_instance, message.mailbox_id),
             build,
+            None,
+            delivery,
         )
         .await
     }
@@ -506,46 +596,35 @@ impl RopContext<'_, '_> {
         mailbox_id: u32,
         guids: StoreGuids,
         build: MimeBuild,
+        subject: Option<&str>,
+        delivery: Delivery<'_>,
     ) -> Result<Vec<u8>, RopError> {
         let server = self.request.server;
         let resolver =
             DirectoryResolver::for_content(server, self.request.access_token, content).await?;
-        let org = org_dn().ok_or(ErrorCode::ERROR)?;
-        let opts = ConvertOptions {
-            org_dn: &org,
-            store: Some(StoreIds {
-                store_guid: guids.mailbox,
-                replguid: guids.replica,
-            }),
-            body_preference: BodyPreference::Html,
-            tnef: TnefPolicy::Decode,
-            max_decoded: MAX_DECODED,
-        };
-        let itip = match (build, meeting_message(content)) {
-            (MimeBuild::Full, Some(message)) => {
-                self.meeting_itip(content, mailbox_id, message, &resolver)
+        let itip = match (build, delivery, meeting_message(content)) {
+            (MimeBuild::Full, Delivery::Save | Delivery::Submit, Some(message))
+                if !proposes_time(content) =>
+            {
+                self.meeting_itip(content, mailbox_id, message, &resolver, delivery)
                     .await?
             }
             _ => None,
         };
-        let calendar = itip
-            .as_ref()
-            .map(|(method, text)| CalendarPart { method, text });
-        let mut raw = Vec::new();
-        message_to_mime(content, &resolver, &opts, calendar, &mut raw)
-            .map_err(|err| RopError::Code(convert_error(err)))?;
-        if raw.len() > server.core.email.mail_max_size {
-            return Err(RopError::Code(ErrorCode::TOO_BIG));
-        }
-        Ok(raw)
+        let calendar = delivery.calendar().or_else(|| {
+            itip.as_ref()
+                .map(|(method, text)| CalendarPart { method, text })
+        });
+        resolved_mime(server, &resolver, content, guids, subject, calendar)
     }
 
-    async fn meeting_itip(
+    pub(super) async fn meeting_itip(
         &mut self,
         content: &MessageContent,
         account_id: u32,
         message: MeetingMessage,
         resolver: &DirectoryResolver,
+        delivery: Delivery<'_>,
     ) -> Result<Option<(ICalendarMethod, String)>, RopError> {
         let Some(uid) = meeting_uid(&content.props) else {
             return Ok(None);
@@ -556,17 +635,47 @@ impl RopContext<'_, '_> {
             .await
             .caused_by(trc::location!())?;
         let addresses = account_info.addresses();
-        let sender = match message {
-            MeetingMessage::Accepted | MeetingMessage::Tentative | MeetingMessage::Declined => {
-                self.invited_address(account_id, &uid, addresses).await?
+        let multi_address_reply = addresses.len() > 1
+            && matches!(
+                message,
+                MeetingMessage::Accepted | MeetingMessage::Tentative | MeetingMessage::Declined
+            );
+        let instance_date = meeting_instance_date(&content.props);
+        let event = if instance_date.is_some() || multi_address_reply {
+            self.uid_event(account_id, &uid).await?
+        } else if matches!(delivery, Delivery::Submit) && meeting_names_occurrence(&content.props) {
+            match self.uid_event(account_id, &uid).await {
+                Ok(event) => event,
+                Err(err) => {
+                    trc::error!(
+                        err.details("MAPI meeting message sent without reading the stored series")
+                    );
+                    None
+                }
             }
-            MeetingMessage::Request | MeetingMessage::Cancel => None,
+        } else {
+            None
         };
+        let occurrence = instance_date
+            .zip(event.as_ref())
+            .and_then(|(date, event)| meeting_occurrence(event, date));
+        let sender = event
+            .as_ref()
+            .filter(|_| multi_address_reply)
+            .and_then(|event| invited_address(event, addresses));
         let Some(sender) = sender.or_else(|| addresses.first().map(String::as_str)) else {
             return Ok(None);
         };
         let mut ical = new_event(&uid, Timestamp::now());
-        match meeting_to_itip(&mut ical, message, content, sender, resolver) {
+        match meeting_to_itip(
+            &mut ical,
+            message,
+            content,
+            sender,
+            resolver,
+            occurrence,
+            event.as_ref(),
+        ) {
             Ok(()) => Ok(Some((message.method(), ical.to_string()))),
             Err(err) => {
                 trc::event!(
@@ -580,21 +689,24 @@ impl RopContext<'_, '_> {
         }
     }
 
-    async fn invited_address<'a>(
+    pub(super) async fn uid_event(
         &self,
         account_id: u32,
         uid: &str,
-        addresses: &'a [String],
-    ) -> trc::Result<Option<&'a str>> {
-        if addresses.len() < 2 || !self.types.contains(DataType::CalendarEvent) {
+    ) -> trc::Result<Option<ICalendar>> {
+        if !self.types.contains(DataType::CalendarEvent) {
             return Ok(None);
         }
         let server = self.request.server;
         let Some(document_id) = server
-            .fetch_groupware_resources(account_id, account_id, SyncCollection::Calendar)
+            .document_ids_matching(
+                account_id,
+                Collection::CalendarEvent,
+                CalendarEventField::Uid,
+                uid.as_bytes(),
+            )
             .await
             .caused_by(trc::location!())?
-            .uid_matches(uid)
             .min()
         else {
             return Ok(None);
@@ -611,12 +723,13 @@ impl RopContext<'_, '_> {
         else {
             return Ok(None);
         };
-        let ical = content
-            .deserialize::<CalendarEventContent>()
-            .caused_by(trc::location!())?
-            .data
-            .event;
-        Ok(invited_address(&ical, addresses))
+        Ok(Some(
+            content
+                .deserialize::<CalendarEventContent>()
+                .caused_by(trc::location!())?
+                .into_unfiltered()
+                .event,
+        ))
     }
 
     pub(super) async fn create_mail(
@@ -625,8 +738,11 @@ impl RopContext<'_, '_> {
         container: u32,
         version: ObjectVersion,
         alias: Option<u32>,
+        delivery: Delivery<'_>,
     ) -> Result<Created, RopError> {
-        let content = self.staged_message(message)?.content.clone();
+        let staged = self.staged_message(message)?;
+        staged.settle_read();
+        let content = delivery.content(staged.content.clone());
         let exchange = self.mailbox(message.mailbox_id).await?.exchange;
         self.create_mail_content(
             &content,
@@ -638,6 +754,7 @@ impl RopContext<'_, '_> {
             AccountCategories::new(&exchange),
             version,
             alias,
+            delivery,
         )
         .await
     }
@@ -649,13 +766,17 @@ impl RopContext<'_, '_> {
         categories: AccountCategories<'_>,
         version: ObjectVersion,
         alias: Option<u32>,
+        delivery: Delivery<'_>,
     ) -> Result<Created, RopError> {
+        let subject = original_subject(&content.props);
         let raw = self
             .content_mime(
                 content,
                 target.mailbox_id,
                 StoreGuids::new(target.store_instance, target.mailbox_id),
                 MimeBuild::Full,
+                subject.as_deref(),
+                delivery,
             )
             .await?;
         let parsed = MessageParser::new().parse(&raw);
@@ -665,7 +786,11 @@ impl RopContext<'_, '_> {
             content,
             &envelope_props(parsed.as_ref()),
             server.core.exchange.max_object_size,
-            |_| true,
+            |key| {
+                subject.is_none()
+                    || !matches!(key, PropKeyRef::Tag(id)
+                        if id == tags::SUBJECT_PREFIX.id() || id == tags::NORMALIZED_SUBJECT.id())
+            },
         );
         let mut keywords = MailFlags::from_props(&content.props, TouchedFlags::ALL)
             .with_verb(&content.props)
@@ -675,7 +800,7 @@ impl RopContext<'_, '_> {
             let names = names
                 .iter()
                 .map(AsRef::as_ref)
-                .collect::<SmallVec<[&str; 8]>>();
+                .collect::<SmallVec<&str, 8>>();
             match categories.add_keywords(
                 &server.core.email.limits,
                 &names,
@@ -746,7 +871,9 @@ impl RopContext<'_, '_> {
     }
 
     async fn envelope_derived(&mut self, message: &MessageObject) -> Result<ContentBag, RopError> {
-        let raw = self.staged_mime(message, MimeBuild::Envelope).await?;
+        let raw = self
+            .staged_mime(message, MimeBuild::Envelope, Delivery::Save)
+            .await?;
         let mut derived = ContentBag::new();
         if let Some(parsed) = MessageParser::new().parse_headers(&raw) {
             derive_envelope_props(&parsed, None, &mut derived);
@@ -754,17 +881,56 @@ impl RopContext<'_, '_> {
         Ok(derived)
     }
 
+    async fn keeps_recipients(
+        &mut self,
+        message: &MessageObject,
+        container: u32,
+        base: MapiId,
+    ) -> Result<bool, RopError> {
+        let staged = self.staged_message(message)?;
+        let Touched::Recipients(keys) = &staged.touched else {
+            return Ok(false);
+        };
+        if keys.iter().any(|key| key.as_ref() == CLASS_KEY)
+            || meeting_message(&staged.content) != Some(MeetingMessage::Request)
+        {
+            return Ok(false);
+        }
+        let representing = Representing::of(&staged.content.props);
+        let account_info = self
+            .request
+            .server
+            .account_info(message.mailbox_id)
+            .await
+            .caused_by(trc::location!())?;
+        if representing.is_owner(message.mailbox_id, account_info.addresses()) {
+            return Ok(false);
+        }
+        let view = self.mailbox(message.mailbox_id).await?;
+        Ok(view
+            .messages
+            .as_ref()
+            .and_then(|messages| messages.message_data(view.email_document(container, base.id)))
+            .is_some_and(|data| data.keywords & (1 << DRAFT) == 0))
+    }
+
     pub(super) async fn resave_mail(
         &mut self,
         message: &MessageObject,
         container: u32,
         base: MapiId,
-        target: SaveTarget,
+        target: SaveTarget<'_>,
     ) -> Result<(MapiId, Option<u64>, RowBaseline), RopError> {
+        let keeps_recipients = self.keeps_recipients(message, container, base).await?;
         let staged = self.staged_message(message)?;
-        let verb_touched = match &staged.touched {
-            Touched::Keys(keys) => keys.iter().any(|key| key.as_ref() == VERB_KEY),
-            Touched::Structure => staged.content.props.get_any(VERB_KEY).is_some(),
+        let touched = match &staged.touched {
+            Touched::Keys(keys) => Some(keys),
+            Touched::Recipients(keys) if keeps_recipients => Some(keys),
+            Touched::Recipients(_) | Touched::Structure => None,
+        };
+        let verb_touched = match touched {
+            Some(keys) => keys.iter().any(|key| key.as_ref() == VERB_KEY),
+            None => staged.content.props.get_any(VERB_KEY).is_some(),
         };
         let mut flags = (!staged.flags_touched.is_empty() || verb_touched).then(|| {
             let flags = MailFlags::from_props(&staged.content.props, staged.flags_touched);
@@ -778,14 +944,23 @@ impl RopContext<'_, '_> {
         let mut content = staged.content.clone();
         let categories_touched = staged.categories_touched;
         let representing = staged.representing_touched;
-        let mut keys = match &staged.touched {
-            Touched::Keys(keys) if keys.is_empty() && flags.is_none() && !categories_touched => {
+        let mut keys = match touched {
+            Some(keys)
+                if keys.is_empty()
+                    && !keeps_recipients
+                    && flags.is_none()
+                    && !categories_touched
+                    && !target.delivery.is_prepared() =>
+            {
                 return Ok((base, target.origin, target.row));
             }
-            Touched::Keys(keys) => Some(keys.clone()),
-            Touched::Structure => None,
+            Some(keys) => Some(keys.clone()),
+            None => None,
         };
         let stored = self.stored_content(message).await?;
+        if keeps_recipients && content.recipients.len() < stored.recipients.len() {
+            return Err(RopError::Code(ErrorCode::NOT_SUPPORTED));
+        }
         let superseded = superseded_bodies(&content.props, &stored.props, keys.as_deref());
         if !superseded.is_empty() {
             let staged = self.staged_message(message)?;
@@ -795,6 +970,11 @@ impl RopContext<'_, '_> {
             }
             content = staged.content.clone();
         }
+        if target.delivery.is_prepared() {
+            keys = None;
+            content = target.delivery.content(content);
+        }
+        let withdrawn = proposes_time(&stored) && !proposes_time(&content);
         let categories = if categories_touched {
             let view = self.mailbox(message.mailbox_id).await?;
             let document_id = view.email_document(container, base.id);
@@ -833,7 +1013,7 @@ impl RopContext<'_, '_> {
                 !representing.contains(id)
                     || (value.is_some() && value == stored.props.get_any(PropKeyRef::Tag(id)))
             })
-            .collect::<SmallVec<[PropId; 6]>>();
+            .collect::<SmallVec<PropId, 6>>();
         drop(stored);
         let server = self.request.server;
         let access_token = self.request.access_token;
@@ -880,6 +1060,7 @@ impl RopContext<'_, '_> {
                 Some(object) => Some(object.deserialize::<ExchangeObject>()?),
                 None => None,
             };
+            let restores_reply = draft && withdrawn;
             let in_row = |key: PropKeyRef<'_>| {
                 current
                     .as_ref()
@@ -889,10 +1070,11 @@ impl RopContext<'_, '_> {
                 None => Resave::Replace,
                 Some(keys) if keys.is_empty() => Resave::Flags,
                 Some(keys)
-                    if keys.iter().all(|key| {
-                        let key = key.as_ref();
-                        in_row(key) && key != REFERENCES_KEY
-                    }) =>
+                    if !restores_reply
+                        && keys.iter().all(|key| {
+                            let key = key.as_ref();
+                            in_row(key) && key != REFERENCES_KEY && !(draft && key == SUPPRESS_KEY)
+                        }) =>
                 {
                     Resave::Object
                 }
@@ -901,13 +1083,20 @@ impl RopContext<'_, '_> {
                         Some(derived) => derived,
                         empty => empty.insert(self.envelope_derived(message).await?),
                     };
-                    if keys.iter().any(|key| {
-                        let key = key.as_ref();
-                        !is_carried(key)
-                            || derived.get_any(key).is_some()
-                            || (key == REFERENCES_KEY && in_row(key))
-                            || (content.props.get_any(key).is_none() && !in_row(key))
-                    }) {
+                    if restores_reply
+                        || keys.iter().any(|key| {
+                            let key = key.as_ref();
+                            let in_header = if key == SUPPRESS_KEY {
+                                draft
+                            } else {
+                                derived.get_any(key).is_some()
+                            };
+                            in_header
+                                || !(is_carried(key) || key == CODE_PAGE_KEY)
+                                || (key == REFERENCES_KEY && in_row(key))
+                                || (content.props.get_any(key).is_none() && !in_row(key))
+                        })
+                    {
                         Resave::Replace
                     } else {
                         Resave::Object
@@ -928,7 +1117,17 @@ impl RopContext<'_, '_> {
                 return Err(RopError::Code(ErrorCode::ERROR));
             }
             match plan {
-                Resave::Replace if !draft => {
+                Resave::Replace
+                    if !draft
+                        && self
+                            .folder_tree(account_id)
+                            .await?
+                            .get(FolderNode::Stored(FolderRef {
+                                kind: FolderKind::Mailbox,
+                                id: container,
+                            }))
+                            .is_none_or(|entry| entry.class != ContainerClass::StickyNote) =>
+                {
                     return Err(RopError::Code(ErrorCode::NOT_SUPPORTED));
                 }
                 Resave::Replace
@@ -940,7 +1139,10 @@ impl RopContext<'_, '_> {
                 Resave::Replace => {
                     let raw = match &mut mime {
                         Some(raw) => raw,
-                        empty => empty.insert(self.staged_mime(message, MimeBuild::Full).await?),
+                        empty => empty.insert(
+                            self.staged_mime(message, MimeBuild::Full, target.delivery)
+                                .await?,
+                        ),
                     };
                     let parsed = MessageParser::new().parse(raw.as_slice());
                     let mut carried = carried_object(
@@ -1136,12 +1338,12 @@ impl RopContext<'_, '_> {
 pub(super) fn category_target<'x, 'k>(
     names: Option<&'x [Box<str>]>,
     current: impl IntoIterator<Item = Cow<'k, str>>,
-) -> Option<SmallVec<[&'x str; 8]>> {
+) -> Option<SmallVec<&'x str, 8>> {
     let names = names
         .into_iter()
         .flatten()
         .map(AsRef::as_ref)
-        .collect::<SmallVec<[&str; 8]>>();
+        .collect::<SmallVec<&str, 8>>();
     let mut current = current.into_iter();
     let unchanged = names
         .iter()
@@ -1158,7 +1360,7 @@ fn superseded_bodies(
     content: &ContentBag,
     stored: &ContentBag,
     touched: Option<&[PropKey]>,
-) -> SmallVec<[PropId; 2]> {
+) -> SmallVec<PropId, 2> {
     let rtf = PropKeyRef::Tag(tags::RTF_COMPRESSED.id());
     let new_rtf = matches!(content.get_any(rtf), Some(OwnedPropValue::Binary(bytes)) if !bytes.is_empty())
         && content.get_any(rtf) != stored.get_any(rtf);
@@ -1209,6 +1411,7 @@ fn carried_object(
                 {
                     derived.get_any(key) != content.props.get_any(key)
                 }
+                _ if key == SUPPRESS_KEY => true,
                 _ => derived.get_any(key).is_none(),
             }
     });
@@ -1235,6 +1438,34 @@ pub(super) fn write_error(err: trc::Error) -> RopError {
         EventType::Limit(LimitEvent::TenantQuota) => RopError::Code(ErrorCode::QUOTA_EXCEEDED),
         _ => RopError::Internal(err.caused_by(trc::location!())),
     }
+}
+
+pub(in crate::mapi::emsmdb) fn resolved_mime(
+    server: &Server,
+    resolver: &DirectoryResolver,
+    content: &MessageContent,
+    guids: StoreGuids,
+    subject: Option<&str>,
+    calendar: Option<CalendarPart<'_>>,
+) -> Result<Vec<u8>, RopError> {
+    let org = org_dn().ok_or(ErrorCode::ERROR)?;
+    let opts = ConvertOptions {
+        org_dn: &org,
+        store: Some(StoreIds {
+            store_guid: guids.mailbox,
+            replguid: guids.replica,
+        }),
+        body_preference: BodyPreference::Html,
+        tnef: TnefPolicy::Decode,
+        max_decoded: MAX_DECODED,
+    };
+    let mut raw = Vec::new();
+    message_to_mime(content, resolver, &opts, subject, calendar, &mut raw)
+        .map_err(|err| RopError::Code(convert_error(err)))?;
+    if raw.len() > server.core.email.mail_max_size {
+        return Err(RopError::Code(ErrorCode::TOO_BIG));
+    }
+    Ok(raw)
 }
 
 #[cfg(all(test, stalwart_tests))]

@@ -1,7 +1,7 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
- * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
+ * SPDX-License-Identifier: AGPL-3.0-only
  */
 
 use crate::common::time::EasDateForm;
@@ -47,6 +47,7 @@ pub enum SyncItemResponse<'x> {
         server_id: &'x str,
         instance_id: Option<EasDateTime>,
         status: SyncStatus,
+        data: Option<ApplicationData<'x>>,
     },
     Delete {
         server_id: &'x str,
@@ -148,7 +149,7 @@ fn encode_instance_id(enc: &mut Encoder, instance_id: Option<EasDateTime>) {
         && enc.allows(asb::INSTANCE_ID)
     {
         enc.text_with(asb::INSTANCE_ID, |out| {
-            instance_id.write(out, EasDateForm::Punctuated)
+            instance_id.write(out, EasDateForm::Compact)
         });
     }
 }
@@ -187,7 +188,20 @@ impl SyncItemResponse<'_> {
                 server_id,
                 instance_id,
                 status,
+                data: None,
             } => encode_item_status(enc, sync::CHANGE, server_id, *instance_id, *status),
+            SyncItemResponse::Change {
+                server_id,
+                instance_id,
+                status,
+                data: Some(data),
+            } => {
+                enc.start(sync::CHANGE).text_str(sync::SERVER_ID, server_id);
+                encode_instance_id(enc, *instance_id);
+                enc.text_u64(sync::STATUS, u64::from(status.0));
+                encode_data(enc, data);
+                enc.end();
+            }
             SyncItemResponse::Delete {
                 server_id,
                 instance_id,

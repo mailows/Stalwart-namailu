@@ -1,7 +1,7 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
- * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
+ * SPDX-License-Identifier: AGPL-3.0-only
  */
 
 use std::cmp::Ordering;
@@ -18,7 +18,7 @@ const NORMALIZE_AT: usize = MAX_PCL_ENTRIES * 2;
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Pcl {
-    xids: SmallVec<[Xid; 2]>,
+    xids: SmallVec<Xid, 2>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

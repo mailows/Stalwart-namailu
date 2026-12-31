@@ -1,147 +1,119 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
  * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
  */
 
-use ahash::AHashMap;
+use ahash::{AHashSet, RandomState};
 use jmap_tools::{JsonPointer, Key, Map, Value};
+use smallvec::IntoIter;
+use std::{collections::BTreeSet, mem::Discriminant};
 
-use crate::common::timezone::ZonedDateTime;
 use crate::{
     common::{
+        IanaType,
         blob::{BlobIdFn, BlobIdGenerator, BlobIds, BlobOptions, NoBlobIds},
-        jsprop::ordered::OrderedMap,
-        timezone::Tz,
+        budget::CopyBudget,
+        jsprop::{
+            MAX_ID_LENGTH,
+            ordered::{OrderedMap, PositionIndexes},
+        },
+        timezone::{Tz, ZonedDateTime},
     },
     icalendar::{
         ICalendarComponentType, ICalendarEntry, ICalendarParameterName, ICalendarProperty,
+        ICalendarValue, ICalendarValueType,
     },
-    jscalendar::{
-        JSCalendarDateTime, JSCalendarId, JSCalendarProperty, JSCalendarValue,
-        ext::JSCalendarObjectExt,
-    },
+    jscalendar::{JSCalendarDateTime, JSCalendarId, JSCalendarProperty, JSCalendarValue},
 };
 
+pub mod alarm_ids;
+mod alarms;
+mod components;
 pub mod convert;
+mod dates;
+pub(super) mod descriptions;
+mod entry;
+mod jcal;
+mod jsprop;
+mod links;
+mod locations;
+mod members;
+mod object;
 pub mod params;
-pub mod props;
+mod participants;
+mod recurrence;
+mod relations;
+mod series;
 
-const PROPERTY_MAP_CAPACITY: usize = 16;
+type ImportedMap<I, B> = Map<'static, JSCalendarProperty<I>, JSCalendarValue<I, B>>;
+
+type ImportedValue<I, B> = Value<'static, JSCalendarProperty<I>, JSCalendarValue<I, B>>;
+
+type ImportedMember<I, B> = (Key<'static, JSCalendarProperty<I>>, ImportedValue<I, B>);
+
+type ImportedPatch<I, B> = (JsonPointer<JSCalendarProperty<I>>, ImportedValue<I, B>);
+
+type RemainingValues = IntoIter<ICalendarValue, 1>;
 
 #[derive(Default)]
-#[allow(clippy::type_complexity)]
 struct State<I: JSCalendarId, B: JSCalendarId> {
     component_type: ICalendarComponentType,
     entries: PropertyMap<I, B>,
     ical_converted_properties: OrderedMap<String, ICalendarConvertedProperty<I, B>>,
-    ical_properties: Vec<Value<'static, JSCalendarProperty<I>, JSCalendarValue<I, B>>>,
-    ical_components: Option<Value<'static, JSCalendarProperty<I>, JSCalendarValue<I, B>>>,
-    recurrence_overrides: Vec<(JSCalendarDateTime, State<I, B>)>,
-    patch_objects: Vec<(
-        JsonPointer<JSCalendarProperty<I>>,
-        Value<'static, JSCalendarProperty<I>, JSCalendarValue<I, B>>,
-    )>,
+    ical_properties: Vec<ImportedValue<I, B>>,
+    ical_components: Option<ImportedValue<I, B>>,
+    recurrence_overrides: RecurrenceOverrides<I, B>,
+    patch_objects: Vec<ImportedPatch<I, B>>,
     link_ids: LinkIds,
-    parameters: Map<'static, JSCalendarProperty<I>, JSCalendarValue<I, B>>,
+    virtual_location_ids: LinkIds,
+    key_indexes: PositionIndexes<MemberPath<I>>,
+    participants_by_address: Option<Box<AddressIndex>>,
+    attendee_components: AHashSet<usize>,
+    parameters: ImportedMap<I, B>,
     jsid: Option<String>,
     uid: Option<String>,
+    main_location_id: Option<String>,
     recurrence_id: Option<ZonedDateTime>,
     recurrence_id_is_date: bool,
+    start: Option<ZonedDateTime>,
+    start_is_date: bool,
     due: Option<ZonedDateTime>,
     tz_start: Option<Tz>,
     tz_end: Option<Tz>,
     has_dates: bool,
     has_end: bool,
+    ends_by_date: bool,
+    recurs: bool,
+    sequence: i64,
+    has_stated_owner: bool,
+    reads_owner_role: bool,
+    has_owner_role: bool,
+    has_unknown_privacy: bool,
+    has_locations: bool,
+    has_derived_location: bool,
+    has_address_lookup: bool,
     map_component: bool,
     is_recurrence_instance: bool,
     include_ical_components: bool,
+    max_id_length: usize,
 }
 
-struct PropertyMap<I: JSCalendarId, B: JSCalendarId>(
-    Map<'static, JSCalendarProperty<I>, JSCalendarValue<I, B>>,
+type PropertyTag<I> = Discriminant<JSCalendarProperty<I>>;
+
+type MemberPath<I> = (PropertyTag<I>, Option<(usize, PropertyTag<I>)>);
+
+struct PropertyMap<I: JSCalendarId, B: JSCalendarId>(ImportedMap<I, B>);
+
+#[derive(Default)]
+struct RecurrenceOverrides<I: JSCalendarId, B: JSCalendarId>(
+    Vec<(JSCalendarDateTime, State<I, B>)>,
 );
 
-struct PropertyEntry<'a, I: JSCalendarId, B: JSCalendarId> {
-    map: &'a mut Map<'static, JSCalendarProperty<I>, JSCalendarValue<I, B>>,
-    key: Key<'static, JSCalendarProperty<I>>,
-}
-
-impl<I: JSCalendarId, B: JSCalendarId> Default for PropertyMap<I, B> {
-    fn default() -> Self {
-        Self(Map::from(Vec::with_capacity(PROPERTY_MAP_CAPACITY)))
-    }
-}
-
-impl<I: JSCalendarId, B: JSCalendarId> PropertyMap<I, B> {
-    #[inline]
-    fn insert(
-        &mut self,
-        key: Key<'static, JSCalendarProperty<I>>,
-        value: Value<'static, JSCalendarProperty<I>, JSCalendarValue<I, B>>,
-    ) -> Option<Value<'static, JSCalendarProperty<I>, JSCalendarValue<I, B>>> {
-        self.0.upsert(key, value)
-    }
-
-    #[inline]
-    fn entry(&mut self, key: Key<'static, JSCalendarProperty<I>>) -> PropertyEntry<'_, I, B> {
-        PropertyEntry {
-            map: &mut self.0,
-            key,
-        }
-    }
-
-    #[inline]
-    fn get(
-        &self,
-        key: &Key<'_, JSCalendarProperty<I>>,
-    ) -> Option<&Value<'static, JSCalendarProperty<I>, JSCalendarValue<I, B>>> {
-        self.0.lookup(key)
-    }
-
-    #[inline]
-    fn contains_key(&self, key: &Key<'_, JSCalendarProperty<I>>) -> bool {
-        self.0.key_position(key).is_some()
-    }
-
-    fn retain(
-        &mut self,
-        mut keep: impl FnMut(
-            &Key<'static, JSCalendarProperty<I>>,
-            &mut Value<'static, JSCalendarProperty<I>, JSCalendarValue<I, B>>,
-        ) -> bool,
-    ) {
-        self.0
-            .as_mut_vec()
-            .retain_mut(|(key, value)| keep(key, value));
-    }
-
-    #[inline]
-    fn into_map(self) -> Map<'static, JSCalendarProperty<I>, JSCalendarValue<I, B>> {
-        self.0
-    }
-}
-
-impl<'a, I: JSCalendarId, B: JSCalendarId> PropertyEntry<'a, I, B> {
-    #[inline]
-    fn or_insert_with(
-        self,
-        value: impl FnOnce() -> Value<'static, JSCalendarProperty<I>, JSCalendarValue<I, B>>,
-    ) -> &'a mut Value<'static, JSCalendarProperty<I>, JSCalendarValue<I, B>> {
-        let position = match self.map.key_position(&self.key) {
-            Some(position) => position,
-            None => {
-                self.map.insert_unchecked(self.key, value());
-                self.map.len() - 1
-            }
-        };
-        &mut self.map.as_mut_vec()[position].1
-    }
-}
-
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct ICalendarConvertedProperty<I: JSCalendarId, B: JSCalendarId> {
-    name: Option<ICalendarProperty>,
+    name: ICalendarProperty,
+    value_type: Option<IanaType<ICalendarValueType, String>>,
     params: ICalendarParams<I, B>,
 }
 
@@ -152,17 +124,33 @@ struct ICalendarParams<I: JSCalendarId, B: JSCalendarId>(
 
 #[derive(Debug)]
 enum ParamValues<I: JSCalendarId, B: JSCalendarId> {
-    One(Value<'static, JSCalendarProperty<I>, JSCalendarValue<I, B>>),
-    Many(Vec<Value<'static, JSCalendarProperty<I>, JSCalendarValue<I, B>>>),
+    One(ImportedValue<I, B>),
+    Many(Vec<ImportedValue<I, B>>),
 }
 
 #[derive(Debug, Default)]
-struct LinkIds(AHashMap<String, LinkId>);
+struct AddressIndex {
+    state: RandomState,
+    positions: BTreeSet<(u64, usize)>,
+    indexed: usize,
+}
+
+#[derive(Debug, Default)]
+struct LinkIds(OrderedMap<String, LinkId>);
 
 #[derive(Debug, Clone, Copy)]
 struct LinkId {
-    position: usize,
+    position: Option<usize>,
     next_suffix: u32,
+}
+
+impl Default for LinkId {
+    fn default() -> Self {
+        Self {
+            position: None,
+            next_suffix: 2,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -183,14 +171,20 @@ enum ConvertedTo {
 pub struct ImportOptions<G = NoBlobIds> {
     include_ical_components: bool,
     return_first: bool,
+    copy_prod_id: bool,
+    max_copied_size: Option<usize>,
     blobs: BlobOptions<G>,
 }
 
 pub(super) struct ImportContext<'a, B> {
     include_ical_components: bool,
     return_first: bool,
+    copy_prod_id: bool,
+    max_id_length: usize,
+    keep_repeated_methods: bool,
     blob_ids: Option<BlobIds<'a, B>>,
-    task_series: Vec<(String, convert::TaskAnchors)>,
+    task_series: Vec<(String, alarms::TaskAnchors)>,
+    copy_budget: CopyBudget,
 }
 
 impl Default for ImportOptions {
@@ -198,6 +192,8 @@ impl Default for ImportOptions {
         Self {
             include_ical_components: true,
             return_first: false,
+            copy_prod_id: false,
+            max_copied_size: None,
             blobs: BlobOptions::default(),
         }
     }
@@ -220,6 +216,16 @@ impl<G> ImportOptions<G> {
         self
     }
 
+    pub fn copy_prod_id(mut self, copy_prod_id: bool) -> Self {
+        self.copy_prod_id = copy_prod_id;
+        self
+    }
+
+    pub fn for_comparison(mut self, max_copied_size: usize) -> Self {
+        self.max_copied_size = Some(max_copied_size);
+        self
+    }
+
     pub fn with_blob_ids<B, F>(self, blob_ids: F) -> ImportOptions<BlobIdFn<F>>
     where
         F: FnMut(&[u8]) -> Option<B>,
@@ -231,6 +237,8 @@ impl<G> ImportOptions<G> {
         ImportOptions {
             include_ical_components: self.include_ical_components,
             return_first: self.return_first,
+            copy_prod_id: self.copy_prod_id,
+            max_copied_size: self.max_copied_size,
             blobs: self.blobs.with_handler(blob_id_generator),
         }
     }
@@ -242,8 +250,14 @@ impl<G> ImportOptions<G> {
         ImportContext {
             include_ical_components: self.include_ical_components,
             return_first: self.return_first,
+            copy_prod_id: self.copy_prod_id,
+            max_id_length: self.max_copied_size.map_or(MAX_ID_LENGTH, |_| usize::MAX),
+            keep_repeated_methods: self.max_copied_size.is_some(),
             blob_ids: self.blobs.blob_ids(),
             task_series: Vec::new(),
+            copy_budget: self
+                .max_copied_size
+                .map_or_else(CopyBudget::default, CopyBudget::with_size),
         }
     }
 }

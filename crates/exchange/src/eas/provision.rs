@@ -1,12 +1,12 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
- * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
+ * SPDX-License-Identifier: AGPL-3.0-only
  */
 
 use super::{
     context::EasContext,
-    device::{PolicyKey, WipeState, stored_eas_device},
+    device::{PolicyKey, WipeState},
     response::EasResponse,
 };
 use crate::store::eas::EasStore;
@@ -85,7 +85,7 @@ impl EasProvision for Server {
                     if acknowledged.is_some() {
                         response.status = ProvisionStatus::PROTOCOL_ERROR;
                     }
-                    if wipe == WipeState::AccountOnly && ctx.version.is_16() {
+                    if wipe == WipeState::AccountOnly {
                         response.account_only_remote_wipe = true;
                     } else {
                         response.remote_wipe = true;
@@ -132,31 +132,18 @@ async fn eas_policy(
         });
     }
 
-    let stored = stored_eas_device(server, ctx.account_id, ctx.device.slot)
-        .await?
-        .map(|device| PolicyKey::from_stored(device.policy_key));
-    match (stored, policy.policy_key) {
-        (Some(PolicyKey::Temporary(issued)), Some(sent)) if issued == sent => {
-            let key = PolicyKey::new_permanent();
-            server
-                .update_eas_device(ctx.device_account, ctx.device.slot, |device| {
-                    device.policy_key = key;
-                })
-                .await?;
-            Ok(PolicyResponse {
-                policy_type: POLICY_TYPE_WBXML,
-                status: PolicyStatus::SUCCESS,
-                policy_key: Some(key),
-                document: None,
-            })
-        }
-        _ => Ok(PolicyResponse {
-            policy_type: POLICY_TYPE_WBXML,
-            status: PolicyStatus::WRONG_POLICY_KEY,
-            policy_key: None,
-            document: None,
-        }),
-    }
+    let key = PolicyKey::new_permanent();
+    server
+        .update_eas_device(ctx.device_account, ctx.device.slot, |device| {
+            device.policy_key = key;
+        })
+        .await?;
+    Ok(PolicyResponse {
+        policy_type: POLICY_TYPE_WBXML,
+        status: PolicyStatus::SUCCESS,
+        policy_key: Some(key),
+        document: None,
+    })
 }
 
 fn encode(ctx: &EasContext<'_>, response: &ProvisionResponse<'_>) -> EasResponse {

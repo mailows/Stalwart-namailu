@@ -1,7 +1,7 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
- * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
+ * SPDX-License-Identifier: AGPL-3.0-only
  */
 
 pub mod copy;
@@ -52,7 +52,7 @@ use exchange_proto::{
     ids::ews::{EwsChangeKey, EwsObjectId},
 };
 use groupware::cache::GroupwareCache;
-use smallvec::smallvec;
+use smallvec::SmallVec;
 use std::{borrow::Cow, sync::Arc};
 use types::{collection::SyncCollection, keyword::SEEN, type_state::DataType};
 
@@ -241,7 +241,10 @@ fn mailbox_item_not_found() -> Status<'static> {
 #[cold]
 fn non_existent_mailbox(address: &str) -> Status<'static> {
     Status::error(ResponseCode::ErrorNonExistentMailbox, NON_EXISTENT_MAILBOX).with_message_xml(
-        MessageXml::Values(smallvec![(SMTP_ADDRESS, Cow::Owned(address.to_owned()))]),
+        MessageXml::Values(SmallVec::from([(
+            SMTP_ADDRESS,
+            Cow::Owned(address.to_owned()),
+        )])),
     )
 }
 
@@ -286,6 +289,9 @@ pub(crate) fn special_of(name: DistinguishedFolderName) -> Option<SpecialFolder>
         DistinguishedFolderName::Notes => SpecialFolder::Notes,
         DistinguishedFolderName::Journal => SpecialFolder::Journal,
         DistinguishedFolderName::Searchfolders => SpecialFolder::Finder,
+        DistinguishedFolderName::Scheduled => SpecialFolder::Scheduled,
+        DistinguishedFolderName::Conversationhistory => SpecialFolder::ConversationHistory,
+        DistinguishedFolderName::Recipientcache => SpecialFolder::RecipientCache,
         _ => return None,
     })
 }
@@ -311,6 +317,9 @@ fn distinguished_of(special: SpecialFolder) -> Option<DistinguishedFolderName> {
         SpecialFolder::Notes => DistinguishedFolderName::Notes,
         SpecialFolder::Journal => DistinguishedFolderName::Journal,
         SpecialFolder::Finder => DistinguishedFolderName::Searchfolders,
+        SpecialFolder::Scheduled => DistinguishedFolderName::Scheduled,
+        SpecialFolder::ConversationHistory => DistinguishedFolderName::Conversationhistory,
+        SpecialFolder::RecipientCache => DistinguishedFolderName::Recipientcache,
         SpecialFolder::Views
         | SpecialFolder::CommonViews
         | SpecialFolder::Schedule
@@ -377,7 +386,7 @@ impl FolderFieldSet {
         let mut fields = match shape.base {
             BaseShape::IdOnly => Self::ID,
             BaseShape::Default => Self::DEFAULT,
-            BaseShape::AllProperties | BaseShape::PcxPeopleSearch => Self::ALL,
+            BaseShape::AllProperties => Self::ALL,
         };
         for path in &shape.additional {
             fields |= Self::of_path(path);
@@ -683,7 +692,7 @@ impl<'t> FolderRenderer<'t> {
             out.effective_rights = Some(restrict_effective_rights(rights, self.caller, entry));
         }
         if fields.has(FolderFieldSet::DISTINGUISHED) && !matches!(self.face, Face::Group { .. }) {
-            out.distinguished_folder_id = entry.special.and_then(distinguished_of);
+            out.distinguished_folder_id = self.tree.special_of(entry).and_then(distinguished_of);
         }
         if let Some(permissions) = &self.permissions {
             out.permission_set = permissions.render(entry.node, kind == FolderVariant::Calendar);
@@ -754,7 +763,10 @@ impl<'t> FolderRenderer<'t> {
     pub fn value(&self, entry: &'t FolderEntry, prop: FolderProp) -> Option<PropValue<'t>> {
         Some(match prop {
             FolderProp::EntryId => return None,
-            FolderProp::AttrHidden => PropValue::Bool(false),
+            FolderProp::AttrHidden => {
+                PropValue::Bool(entry.special == Some(SpecialFolder::RecipientCache))
+            }
+            FolderProp::AttrReadOnly => PropValue::Bool(false),
             FolderProp::DisplayName => PropValue::Text(self.display_name(entry)),
             FolderProp::Class => {
                 let class = entry.class.as_str();
@@ -838,6 +850,23 @@ fn restrict_effective_rights(
     }
 }
 
+pub(crate) fn item_effective_rights(
+    view: &ViewRights,
+    access_token: &AccessToken,
+    node: FolderNode,
+) -> EffectiveRights {
+    let rights = view.of(node).restrict_items(access_token, node);
+    EffectiveRights {
+        create_associated: Some(false),
+        create_contents: Some(false),
+        create_hierarchy: Some(false),
+        delete: Some(rights.deletes_items(node)),
+        modify: Some(rights.edits_items(node)),
+        read: Some(rights.reads_items()),
+        view_private_items: Some(!view.is_delegate()),
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FolderVariant {
     Folder,
@@ -856,6 +885,7 @@ impl FolderVariant {
             ContainerClass::Appointment => FolderVariant::Calendar,
             ContainerClass::Contact => FolderVariant::Contacts,
             ContainerClass::Task => FolderVariant::Tasks,
+            _ if entry.special == Some(SpecialFolder::RecipientCache) => FolderVariant::Contacts,
             _ => FolderVariant::Folder,
         }
     }

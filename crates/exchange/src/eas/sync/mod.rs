@@ -1,7 +1,7 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
- * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
+ * SPDX-License-Identifier: AGPL-3.0-only
  */
 
 pub mod changes;
@@ -34,11 +34,11 @@ use super::{
     folder_sync::write_state,
     response::{EasResponse, MAX_RESPONSE_BYTES},
     shared_hierarchy::{StickyFolders, has_shared},
-    wait::{ChangeWait, WaitOutcome},
+    wait::{ChangeWait, OwnSyncGuard, WaitOutcome},
 };
 use crate::{
     cache::ExchangeCacheFetch,
-    eas::convert::{email::MailFlags, flag::StoredFlags},
+    eas::convert::{email::MailFlags, event_attachment::AttachmentReply, flag::StoredFlags},
     folders::{ExchangeFolders, FolderNode, FolderTree, SpecialFolder},
     store::{
         FolderKind, FolderRef,
@@ -47,6 +47,7 @@ use crate::{
 };
 use ::email::cache::email::MessageCacheAccess;
 use ::email::cache::{MessageCacheFetch, mailbox::MailboxCacheAccess};
+use ::groupware::cache::GroupwareCache;
 use ahash::AHashSet;
 use common::{MessageStoreCache, Server, cache::exchange::ExchangeAccountCache};
 use exchange_proto::{
@@ -54,7 +55,7 @@ use exchange_proto::{
     eas::{
         commands::{
             MAX_PING_FOLDERS, SyncKeyStr,
-            appdata::{ApplicationData, Calendar},
+            appdata::ApplicationData,
             sync::{
                 ClientCommand, ServerCommand, SyncBody, SyncCollection, SyncItemResponse,
                 SyncOptions, SyncRequest, SyncResponse, SyncResponseBody, SyncResponseCollection,
@@ -165,7 +166,6 @@ enum OutItem {
         item: Box<GroupwareItem>,
         added: bool,
     },
-    Change(TokenBuf, u32),
     Delete(TokenBuf),
     SoftDelete(TokenBuf),
 }
@@ -345,7 +345,7 @@ impl EasSync for Server {
             match run_jobs(self, ctx, &jobs, body.window_size).await? {
                 JobsOutcome::Global(status_code) => return Ok(status(status_code)),
                 JobsOutcome::Collections(mut results) if !results.is_empty() => {
-                    let mut accounts: SmallVec<[u32; 4]> = SmallVec::new();
+                    let mut accounts: SmallVec<u32, 4> = SmallVec::new();
                     for result in results.iter().filter(|result| result.cache.is_some()) {
                         if !accounts.contains(&result.account_id) {
                             accounts.push(result.account_id);
@@ -391,10 +391,36 @@ async fn run_jobs(
         items: window.map_or(usize::MAX, |window| window_size(Some(window))),
         bytes: MAX_RESPONSE_BYTES,
     };
+    let mut caches: SmallVec<AccountCaches, 2> = SmallVec::new();
+    let scoped = jobs
+        .iter()
+        .map(|job| scope_job(ctx, job))
+        .collect::<Vec<_>>();
+    if hierarchy_changed(server, ctx, &scoped, &mut caches).await? {
+        return Ok(JobsOutcome::Global(SyncStatus::FOLDER_HIERARCHY_CHANGED));
+    }
+    let written = jobs
+        .iter()
+        .zip(&scoped)
+        .filter(|(job, _)| {
+            job.request
+                .is_some_and(|request| !request.commands.is_empty())
+        })
+        .filter_map(|(_, scoped)| match scoped {
+            Some((ctx, FolderNode::Stored(folder))) => Some((ctx.account_id, *folder)),
+            _ => None,
+        })
+        .collect::<SmallVec<_, 4>>();
+    let _own_sync = (!written.is_empty())
+        .then(|| OwnSyncGuard::begin(server, ctx, &written))
+        .flatten();
     let mut results = Vec::with_capacity(jobs.len());
-    let mut caches: SmallVec<[AccountCaches; 2]> = SmallVec::new();
-    for job in jobs {
-        if let Some(result) = sync_job(server, ctx, job, &mut budget, &mut caches).await? {
+    for (job, scoped) in jobs.iter().zip(&scoped) {
+        let (ctx, folder) = job_folder(ctx, scoped);
+        let AccountCaches { exchange, tree, .. } = AccountCaches::of(&mut caches, ctx.account_id);
+        if let Some(result) =
+            sync_node(server, ctx, job, folder, &mut budget, exchange, tree).await?
+        {
             if matches!(
                 result.status,
                 SyncStatus::FOLDER_HIERARCHY_CHANGED
@@ -416,7 +442,7 @@ async fn probe_jobs(
     probes: &mut WatchProbes,
 ) -> trc::Result<()> {
     probes.clear();
-    let mut trees: SmallVec<[(u32, FolderTree); 2]> = SmallVec::new();
+    let mut trees: SmallVec<(u32, FolderTree), 2> = SmallVec::new();
     for (slot, job) in jobs.iter().enumerate() {
         let Some((ctx, node)) = ctx
             .resolve_collection(&job.collection_id)
@@ -481,7 +507,7 @@ struct AccountCaches {
 }
 
 impl AccountCaches {
-    fn of(caches: &mut SmallVec<[AccountCaches; 2]>, account_id: u32) -> &mut AccountCaches {
+    fn of(caches: &mut SmallVec<AccountCaches, 2>, account_id: u32) -> &mut AccountCaches {
         let index = match caches
             .iter()
             .position(|cached| cached.account_id == account_id)
@@ -500,24 +526,78 @@ impl AccountCaches {
     }
 }
 
-async fn sync_job(
-    server: &Server,
-    ctx: &EasContext<'_>,
-    job: &Job<'_>,
-    budget: &mut ResponseBudget,
-    caches: &mut SmallVec<[AccountCaches; 2]>,
-) -> trc::Result<Option<JobResult>> {
-    let scoped = ctx
-        .resolve_collection(&job.collection_id)
-        .and_then(|scoped| Some((ctx.scoped(scoped.owner)?, scoped.node)));
-    let (ctx, folder) = match &scoped {
+type ScopedJob<'c, 'x> = Option<(Cow<'c, EasContext<'x>>, FolderNode)>;
+
+fn scope_job<'c, 'x>(ctx: &'c EasContext<'x>, job: &Job<'_>) -> ScopedJob<'c, 'x> {
+    ctx.resolve_collection(&job.collection_id)
+        .and_then(|scoped| Some((ctx.scoped(scoped.owner)?, scoped.node)))
+}
+
+fn job_folder<'c, 'x>(
+    ctx: &'c EasContext<'x>,
+    scoped: &'c ScopedJob<'_, 'x>,
+) -> (&'c EasContext<'x>, JobFolder) {
+    match scoped {
         Some((scoped, node @ FolderNode::Stored(_))) => (scoped.as_ref(), JobFolder::Node(*node)),
         Some((Cow::Borrowed(_), node)) => (ctx, JobFolder::Node(*node)),
         Some((Cow::Owned(_), FolderNode::Special(_))) => (ctx, JobFolder::Empty),
         None => (ctx, JobFolder::Unknown),
-    };
-    let AccountCaches { exchange, tree, .. } = AccountCaches::of(caches, ctx.account_id);
-    sync_node(server, ctx, job, folder, budget, exchange, tree).await
+    }
+}
+
+async fn hierarchy_changed<'x>(
+    server: &Server,
+    ctx: &EasContext<'x>,
+    scoped: &[ScopedJob<'_, 'x>],
+    caches: &mut SmallVec<AccountCaches, 2>,
+) -> trc::Result<bool> {
+    for scoped in scoped {
+        let (ctx, folder) = match job_folder(ctx, scoped) {
+            (_, JobFolder::Unknown) => return Ok(true),
+            (_, JobFolder::Empty) => continue,
+            (ctx, JobFolder::Node(FolderNode::Stored(folder))) => (ctx, folder),
+            (_, JobFolder::Node(FolderNode::Special(_))) => continue,
+        };
+        let missing = match folder.kind {
+            FolderKind::Mailbox if ctx.allows(EasDataKind::Mail) => !server
+                .get_cached_messages(ctx.account_id)
+                .await?
+                .mailboxes
+                .index
+                .contains_key(&folder.id),
+            FolderKind::Calendar | FolderKind::AddressBook => {
+                let AccountCaches { tree, .. } = AccountCaches::of(caches, ctx.account_id);
+                let tree = match tree {
+                    Some(tree) => tree,
+                    None => tree.insert(
+                        server
+                            .exchange_folder_tree(ctx.account_id, ctx.data_types)
+                            .await?,
+                    ),
+                };
+                match tree.get(FolderNode::Stored(folder)) {
+                    None => true,
+                    Some(entry) => match GroupwareKind::from_class(&entry.class) {
+                        Some(kind) if ctx.allows(kind.data_kind()) => server
+                            .fetch_groupware_resources(
+                                ctx.account_id,
+                                ctx.account_id,
+                                kind.collection(),
+                            )
+                            .await?
+                            .container_resource_by_id(folder.id)
+                            .is_none(),
+                        _ => false,
+                    },
+                }
+            }
+            _ => false,
+        };
+        if missing {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 async fn sync_node(
@@ -819,11 +899,7 @@ async fn sync_node(
         }
     }
 
-    let loads: fn(&ServerItem) -> Option<u32> = match class {
-        Class::Notes => ServerItem::with_data,
-        _ => ServerItem::added,
-    };
-    let mut loaded = stream::iter(items.iter().filter_map(loads))
+    let mut loaded = stream::iter(items.iter().filter_map(ServerItem::with_data))
         .map(|document_id| load_mail(server, ctx, &cache, document_id, mail_options))
         .buffered(LOAD_CONCURRENCY);
     for item in &items {
@@ -836,15 +912,10 @@ async fn sync_node(
                     continue;
                 }
             },
-            ServerItem::Change(document_id) if class == Class::Notes => {
-                match loaded.try_next().await?.flatten() {
-                    Some(mail) => OutItem::Replace(ctx.server_id(folder.id, document_id), mail),
-                    None => continue,
-                }
-            }
-            ServerItem::Change(document_id) => {
-                OutItem::Change(ctx.server_id(folder.id, document_id), document_id)
-            }
+            ServerItem::Change(document_id) => match loaded.try_next().await?.flatten() {
+                Some(mail) => OutItem::Replace(ctx.server_id(folder.id, document_id), mail),
+                None => continue,
+            },
             ServerItem::Delete(document_id) => {
                 OutItem::Delete(ctx.server_id(folder.id, document_id))
             }
@@ -1019,6 +1090,7 @@ fn missing_reply(command: &ClientCommand<'_>) -> ItemReply {
             server_id: None,
             status: SyncStatus::CONVERSION_ERROR,
             uid: None,
+            attachments: Vec::new(),
         },
         ClientCommand::Change {
             server_id,
@@ -1028,6 +1100,7 @@ fn missing_reply(command: &ClientCommand<'_>) -> ItemReply {
             server_id: server_id.to_string(),
             instance_id: *instance_id,
             status: SyncStatus::OBJECT_NOT_FOUND,
+            attachments: Vec::new(),
         },
         ClientCommand::Delete {
             server_id,
@@ -1080,7 +1153,6 @@ impl JobResult {
         }
         documents.extend(self.commands.iter().filter_map(|command| match command {
             OutItem::Add(_, mail) | OutItem::Replace(_, mail) => Some(mail.document_id),
-            OutItem::Change(_, document_id) => Some(*document_id),
             _ => None,
         }));
         documents.extend(self.fetched.iter().filter_map(|fetched| match fetched {
@@ -1208,15 +1280,6 @@ fn build_response(
                         data,
                     }
                 }
-                OutItem::Change(server_id, document_id) => {
-                    let Some(flags) = result.flags(exchange, stored, *document_id) else {
-                        continue;
-                    };
-                    ServerCommand::Change {
-                        server_id: server_id.as_str(),
-                        data: ApplicationData::Email(Box::new(flags.change())),
-                    }
-                }
                 OutItem::Put {
                     server_id,
                     item,
@@ -1263,26 +1326,24 @@ fn build_response(
                     server_id,
                     status,
                     uid,
+                    attachments,
                 } => SyncItemResponse::Add {
                     class: class.filter(|class| *class != result.class),
                     client_id,
                     server_id: server_id.as_ref().map(TokenBuf::as_str),
                     status: *status,
-                    data: uid.as_deref().map(|uid| {
-                        ApplicationData::Calendar(Box::new(Calendar {
-                            uid: Some(Cow::Borrowed(uid)),
-                            ..Default::default()
-                        }))
-                    }),
+                    data: AttachmentReply::response_data(uid.as_deref(), attachments),
                 },
                 ItemReply::Change {
                     server_id,
                     instance_id,
                     status,
+                    attachments,
                 } => SyncItemResponse::Change {
                     server_id,
                     instance_id: *instance_id,
                     status: *status,
+                    data: AttachmentReply::response_data(None, attachments),
                 },
                 ItemReply::Delete {
                     server_id,

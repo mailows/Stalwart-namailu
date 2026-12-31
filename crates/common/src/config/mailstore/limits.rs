@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
  * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
  */
@@ -8,11 +8,12 @@ use jmap_proto::{
     error::set::{SetError, SetErrorType},
     object::email::EmailProperty,
 };
-use mail_parser::Message;
+use mail_parser::{Message, PartFlags};
 use std::fmt::Display;
 use types::keyword::Keyword;
 
 pub const MAX_HEADER_ENTRIES: usize = 65_534;
+pub const MAX_HEADER_SIZE: usize = 1024 * 1024;
 const HEADER_TERMINATOR_LEN: usize = b"\r\n".len();
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -32,6 +33,7 @@ pub enum EmailLimitError {
     TooManyHeaders { max: usize },
     TooManyMessageHeaders { max: usize },
     HeaderTooLarge { max: usize },
+    HeaderLimitReached,
 }
 
 impl EmailLimits {
@@ -142,6 +144,11 @@ impl EmailLimits {
             Err(EmailLimitError::HeaderTooLarge {
                 max: self.header_size,
             })
+        } else if message
+            .parts()
+            .any(|part| part.flags().contains(PartFlags::HEADER_LIMIT))
+        {
+            Err(EmailLimitError::HeaderLimitReached)
         } else {
             Ok(())
         }
@@ -163,7 +170,8 @@ impl From<EmailLimitError> for SetError<EmailProperty> {
             }
             EmailLimitError::TooManyHeaders { .. }
             | EmailLimitError::TooManyMessageHeaders { .. }
-            | EmailLimitError::HeaderTooLarge { .. } => SetError::too_large(),
+            | EmailLimitError::HeaderTooLarge { .. }
+            | EmailLimitError::HeaderLimitReached => SetError::too_large(),
         }
         .with_description(err.to_string())
     }
@@ -192,6 +200,12 @@ impl Display for EmailLimitError {
             }
             EmailLimitError::HeaderTooLarge { max } => {
                 write!(f, "An email header cannot exceed {max} bytes.")
+            }
+            EmailLimitError::HeaderLimitReached => {
+                write!(
+                    f,
+                    "An email exceeds the header field, size or value limits in one of its parts."
+                )
             }
         }
     }

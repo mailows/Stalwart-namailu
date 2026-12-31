@@ -1,11 +1,12 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
  * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
  */
 
 use crate::{
     core::{Session, SessionAddress},
+    inbound::FilterResponse,
     queue::{RCPT_NOTIFY_MASK, RCPT_REWRITTEN},
     scripts::ScriptResult,
 };
@@ -52,6 +53,15 @@ impl<T: SessionStream> Session<T> {
                 SpanId = self.data.session_id,
             );
             return self.write(b"503 5.5.1 MAIL is required first.\r\n").await;
+        } else if self.has_chunks() {
+            trc::event!(
+                Smtp(SmtpEvent::InvalidCommand),
+                SpanId = self.data.session_id,
+                Details = "RCPT used after BDAT",
+            );
+            return self
+                .write(b"503 5.5.1 RCPT is not allowed after BDAT.\r\n")
+                .await;
         } else if std::cmp::min(self.data.rcpt_to.len(), self.data.rcpt_oks) >= self.params.rcpt_max
         {
             trc::event!(
@@ -87,6 +97,7 @@ impl<T: SessionStream> Session<T> {
 
         // Build RCPT
         let default_domain = &self.server.core.email.default_domain_name;
+        let received: Box<str> = to.address.as_ref().into();
         let address = if to.address.eq_ignore_ascii_case(POSTMASTER) && !default_domain.is_empty() {
             format!("{POSTMASTER}@{default_domain}")
         } else {
@@ -99,6 +110,7 @@ impl<T: SessionStream> Session<T> {
             address,
             flags: to.flags,
             dsn_info: to.orcpt.map(|e| e.into_owned()),
+            received,
         };
 
         if self.data.rcpt_to.contains(&rcpt) {
@@ -165,14 +177,12 @@ impl<T: SessionStream> Session<T> {
 
             // Milter filtering
             if let Err(message) = self.run_milters(Stage::Rcpt, None, None).await {
-                self.data.rcpt_to.pop();
-                return self.write(message.message.as_bytes()).await;
+                return self.drop_filtered_recipient(message).await;
             }
 
             // MTAHook filtering
             if let Err(message) = self.run_mta_hooks(Stage::Rcpt, None, None).await {
-                self.data.rcpt_to.pop();
-                return self.write(message.message.as_bytes()).await;
+                return self.drop_filtered_recipient(message).await;
             }
 
             // Address rewriting
@@ -230,6 +240,7 @@ impl<T: SessionStream> Session<T> {
                 if !self.data.rcpt_to.contains(&new_addr) {
                     new_addr.flags = orig_addr.flags;
                     new_addr.dsn_info = orig_addr.dsn_info;
+                    new_addr.received = orig_addr.received;
                     new_addr.mark_rewritten(orig_addr.address_lcase);
                     self.data.rcpt_to.push(new_addr);
                 } else {
@@ -436,6 +447,7 @@ impl<T: SessionStream> Session<T> {
                 };
                 if member_addr != list_addr {
                     member_addr.dsn_info = Some(list_received.to_string());
+                    member_addr.received = list_addr.received.clone();
                     member_addr.flags =
                         (list_addr.flags & !RCPT_NOTIFY_MASK) | RCPT_NOTIFY_NEVER | RCPT_REWRITTEN;
                     expanded.push(member_addr);
@@ -489,6 +501,14 @@ impl<T: SessionStream> Session<T> {
 
         self.data.rcpt_oks += 1;
         self.write(b"250 2.1.5 OK\r\n").await
+    }
+
+    async fn drop_filtered_recipient(&mut self, response: FilterResponse) -> Result<(), ()> {
+        self.data.rcpt_to.pop();
+        if response.is_accepted() {
+            self.data.rcpt_oks += 1;
+        }
+        self.write_filter_response(response).await
     }
 
     async fn rcpt_error(&mut self, response: &[u8], rcpt: String) -> Result<(), ()> {

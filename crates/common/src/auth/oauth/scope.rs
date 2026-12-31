@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
  * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
  */
@@ -392,6 +392,11 @@ permission_scopes!(
         DavCalQuery,
         DavCalMultiGet,
         DavCalFreeBusyQuery,
+        CalendarBookingPublish,
+        CalendarBookingManageTemplates,
+        CalendarPollPublicLink,
+        CalendarPollInvite,
+        CalendarLinkPublish,
     ],
     OAuthScopes::INTEROPERABLE => [
         JmapPushSubscriptionGet,
@@ -506,6 +511,8 @@ permission_scopes!(
         SysAccountSettingsUpdate,
         SysCalendarSettingsGet,
         SysCalendarSettingsUpdate,
+        SysVideoProviderGet,
+        SysVideoProviderQuery,
         SysPublicKeyGet,
         SysPublicKeyCreate,
         SysPublicKeyUpdate,
@@ -516,6 +523,35 @@ permission_scopes!(
         SysMaskedEmailUpdate,
         SysMaskedEmailDestroy,
         SysMaskedEmailQuery,
+        SysBookingProfileGet,
+        SysBookingProfileUpdate,
+        SysBookingPageGet,
+        SysBookingPageCreate,
+        SysBookingPageUpdate,
+        SysBookingPageDestroy,
+        SysBookingPageQuery,
+        SysBookingSlotGet,
+        SysBookingSlotQuery,
+        SysBookingGet,
+        SysBookingCreate,
+        SysBookingUpdate,
+        SysBookingDestroy,
+        SysBookingQuery,
+        SysPollGet,
+        SysPollCreate,
+        SysPollUpdate,
+        SysPollDestroy,
+        SysPollQuery,
+        SysPollResponseGet,
+        SysPollResponseCreate,
+        SysPollResponseUpdate,
+        SysPollResponseDestroy,
+        SysPollResponseQuery,
+        SysCalendarLinkGet,
+        SysCalendarLinkCreate,
+        SysCalendarLinkUpdate,
+        SysCalendarLinkDestroy,
+        SysCalendarLinkQuery,
     ],
 );
 

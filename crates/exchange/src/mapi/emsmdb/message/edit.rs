@@ -1,13 +1,14 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
- * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
+ * SPDX-License-Identifier: AGPL-3.0-only
  */
 
 use super::{
     fai::{FaiRowFilter, holds_normal_fai_rows},
     groupware_move::{GroupwareMove, GroupwareRoute},
-    save::MailContainer,
+    meeting_copy::deleted_meeting,
+    save::{Delivery, MailContainer},
 };
 use crate::{
     eas::folder_sync::MAX_STATE_ATTEMPTS,
@@ -20,9 +21,10 @@ use crate::{
             access::ItemWrite,
             execute::{RopContext, RopError, RopResult},
             folder::folder_data_type,
+            ics::kept::KeptSeries,
             state::{ServerObject, mail_container},
         },
-        ids::{IdSpace, MapiId},
+        ids::{ChangeSpace, IdSpace, MapiId},
     },
     store::{FolderKind, FolderRef, folder::FaiClientKey, object::ObjectVersion},
 };
@@ -45,8 +47,9 @@ use exchange_proto::{
 };
 use groupware::{
     cache::GroupwareCache,
-    calendar::write::{EventWriter, ItipMode},
-    contact::write::CardWriter,
+    calendar::event::writer::{EventWriter, ItipMode},
+    contact::writer::CardWriter,
+    write::WriteContext,
 };
 use smallvec::SmallVec;
 use std::mem;
@@ -268,12 +271,11 @@ impl RopContext<'_, '_> {
         match mail_container(source.counter) {
             Some(from) if from == to && !request.want_copy => {}
             Some(from) => {
-                let source_allowed = if request.want_copy {
-                    self.items_readable(source).await?
-                } else {
-                    self.write_allowed(source.mailbox_id, source.counter, ItemWrite::MoveOut)
-                        .await?
-                };
+                let source_allowed = self.items_readable(source).await?
+                    && (request.want_copy
+                        || self
+                            .write_allowed(source.mailbox_id, source.counter, ItemWrite::MoveOut)
+                            .await?);
                 let target = if request.want_copy {
                     ItemWrite::Create
                 } else {
@@ -329,7 +331,7 @@ impl RopContext<'_, '_> {
         if !selection.groupware.is_empty() {
             partial |=
                 if !request.want_copy && self.in_deleted_items(source.mailbox_id, dest).await? {
-                    self.destroy_groupware(source, &mut selection.groupware)
+                    self.destroy_groupware(source, &mut selection.groupware, None)
                         .await?
                 } else {
                     true
@@ -380,7 +382,7 @@ impl RopContext<'_, '_> {
         message_ids: &EidArray<'_>,
     ) -> Result<bool, RopError> {
         let source = self.source_folder(rop.header.input_handle)?;
-        self.remove_selected(source, message_ids.iter()).await
+        self.remove_selected(source, message_ids.iter(), None).await
     }
 
     pub(in crate::mapi::emsmdb) async fn remove_message_ids(
@@ -388,6 +390,7 @@ impl RopContext<'_, '_> {
         mailbox_id: u32,
         counter: u64,
         message_ids: &[Eid],
+        kept: Option<(u32, &mut KeptSeries)>,
     ) -> Result<bool, RopError> {
         self.remove_selected(
             SourceFolder {
@@ -395,6 +398,7 @@ impl RopContext<'_, '_> {
                 counter,
             },
             message_ids.iter().copied(),
+            kept,
         )
         .await
     }
@@ -403,6 +407,7 @@ impl RopContext<'_, '_> {
         &mut self,
         source: SourceFolder,
         message_ids: impl Iterator<Item = Eid>,
+        kept: Option<(u32, &mut KeptSeries)>,
     ) -> Result<bool, RopError> {
         let mut selection = self.select(source, message_ids).await?;
         let mut partial = selection.partial;
@@ -427,7 +432,7 @@ impl RopContext<'_, '_> {
         }
         if !selection.groupware.is_empty() {
             partial |= self
-                .destroy_groupware(source, &mut selection.groupware)
+                .destroy_groupware(source, &mut selection.groupware, kept)
                 .await?;
         }
         selection.fai.append(&mut selection.normal_fai);
@@ -466,6 +471,7 @@ impl RopContext<'_, '_> {
                     AccountCategories::new(&exchange),
                     ObjectVersion::Server,
                     None,
+                    Delivery::Save,
                 )
                 .await
             {
@@ -582,7 +588,7 @@ impl RopContext<'_, '_> {
         if partial && container.is_none() && !associated_allowed {
             return Ok(true);
         }
-        let mut children = SmallVec::<[FolderNode; 8]>::new();
+        let mut children = SmallVec::<FolderNode, 8>::new();
         if subfolders && delete_allowed {
             for entry in tree.children(node) {
                 if entry.special.is_none()
@@ -670,7 +676,11 @@ impl RopContext<'_, '_> {
             _ => None,
         };
         for eid in message_ids {
-            match MapiId::from_eid(eid) {
+            let id = match &view {
+                Some(view) => view.item_id(source.counter, eid),
+                None => MapiId::from_eid(eid),
+            };
+            match id {
                 Some(id) if id.space == IdSpace::Fai => selection.fai.push(id.id),
                 Some(id) if groupware.is_some_and(|groupware| groupware.space() == id.space) => {
                     selection.groupware.push(id.id);
@@ -735,6 +745,7 @@ impl RopContext<'_, '_> {
                 counter: folder,
             },
             &mut vec![document_id],
+            None,
         )
         .await
     }
@@ -743,6 +754,7 @@ impl RopContext<'_, '_> {
         &mut self,
         source: SourceFolder,
         documents: &mut Vec<u32>,
+        mut kept: Option<(u32, &mut KeptSeries)>,
     ) -> Result<bool, RopError> {
         let Some(container) = GroupwareContainer::of(source.counter) else {
             return Ok(true);
@@ -811,14 +823,15 @@ impl RopContext<'_, '_> {
                     .account_info(account_id)
                     .await
                     .caused_by(trc::location!())?;
-                let writer = EventWriter {
+                let writer = EventWriter::new(WriteContext {
                     server,
                     access_token,
                     account_id,
                     resources: &resources,
                     account_info: &account_info,
-                };
+                });
                 let sees_all = matches!(rights, ViewRights::Owner | ViewRights::Member);
+                let replica = self.store_guids(account_id).await?.replica;
                 for &document_id in documents.iter() {
                     let Some(path) =
                         resources.format_resource_path_by_parent(document_id, calendar)
@@ -828,8 +841,42 @@ impl RopContext<'_, '_> {
                     };
                     let mut done = false;
                     for _ in 0..MAX_STATE_ATTEMPTS {
+                        let mut meeting = None;
                         let deleted = match writer.prepare_delete(calendar, document_id).await {
-                            Ok(deletion) => {
+                            Ok(mut deletion) => {
+                                if let Some((collector, _)) = &kept {
+                                    let unseen = match deletion
+                                        .event()
+                                        .caused_by(trc::location!())?
+                                        .version
+                                        .change_id()
+                                        .and_then(|change_id| {
+                                            ChangeSpace::Calendar.cn(change_id.max(1))
+                                        }) {
+                                        Some(cn) => {
+                                            !self.collector_seen(*collector, replica, cn)?
+                                        }
+                                        None => false,
+                                    };
+                                    meeting = match deleted_meeting(
+                                        &writer,
+                                        document_id,
+                                        &mut deletion,
+                                        unseen,
+                                    )
+                                    .await
+                                    {
+                                        Ok(meeting) => meeting,
+                                        Err(err) => {
+                                            trc::error!(
+                                                err.account_id(account_id)
+                                                    .document_id(document_id)
+                                                    .details("MAPI deleted series not kept")
+                                            );
+                                            None
+                                        }
+                                    };
+                                }
                                 writer
                                     .delete(deletion, None, ItipMode::Suppress, Some(path.clone()))
                                     .await
@@ -839,6 +886,9 @@ impl RopContext<'_, '_> {
                         let failure = match deleted {
                             Ok(()) => {
                                 done = true;
+                                if let (Some((_, kept)), Some(meeting)) = (&mut kept, meeting) {
+                                    kept.insert(meeting);
+                                }
                                 break;
                             }
                             Err(err) => event_failure(err)?,

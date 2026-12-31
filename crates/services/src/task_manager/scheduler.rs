@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
  * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
  */
@@ -27,14 +27,26 @@ use registry::{
     },
     types::EnumImpl,
 };
-use store::write::now;
+use store::{InMemoryStore, build::cluster::NodePeers, write::now};
 // SPDX-SnippetBegin
-// SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+// SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
 // SPDX-License-Identifier: LicenseRef-SEL
+#[cfg(feature = "enterprise")]
+use common::enterprise::alerts::AlertTracker;
 #[cfg(feature = "enterprise")]
 use store::{BlobStore, write::SearchIndex};
 // SPDX-SnippetEnd
 use trc::{ClusterEvent, Collector, MetricType, TaskManagerEvent, TelemetryEvent};
+
+// SPDX-SnippetBegin
+// SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
+// SPDX-License-Identifier: LicenseRef-SEL
+#[cfg(feature = "enterprise")]
+enum AlertRun {
+    Idle(AlertTracker),
+    Running(tokio::task::JoinHandle<AlertTracker>),
+}
+// SPDX-SnippetEnd
 
 #[derive(PartialEq, Eq)]
 struct Action {
@@ -54,7 +66,7 @@ enum Event {
     CheckExternalPublicKeys,
     RenewNodeIdLease,
     // SPDX-SnippetBegin
-    // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+    // SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
     // SPDX-License-Identifier: LicenseRef-SEL
     #[cfg(feature = "enterprise")]
     InternalMetrics,
@@ -73,7 +85,7 @@ struct Queue {
 }
 
 // SPDX-SnippetBegin
-// SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+// SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
 // SPDX-License-Identifier: LicenseRef-SEL
 #[cfg(feature = "enterprise")]
 const METRIC_ALERTS_INTERVAL: Duration = Duration::from_secs(5 * 60);
@@ -83,6 +95,7 @@ pub fn spawn_task_scheduler(inner: Arc<Inner>) {
     tokio::spawn(async move {
         trc::event!(TaskManager(TaskManagerEvent::SchedulerStarted));
         let start_time = SystemTime::now();
+        let node_peers = Arc::new(NodePeers::default());
 
         // Add all events to queue
         let mut queue = Queue::default();
@@ -108,12 +121,10 @@ pub fn spawn_task_scheduler(inner: Arc<Inner>) {
             );
 
             // Node ID lease renewal
-            if server.core.storage.coordinator.is_enabled() {
-                queue.schedule(
-                    Instant::now() + server.registry().refresh_node_id_interval(),
-                    Event::RenewNodeIdLease,
-                );
-            }
+            queue.schedule(
+                Instant::now() + server.registry().refresh_node_id_interval(),
+                Event::RenewNodeIdLease,
+            );
 
             // Spam classifier training
             if let Some(train_interval) = server
@@ -154,7 +165,7 @@ pub fn spawn_task_scheduler(inner: Arc<Inner>) {
             queue.schedule(Instant::now(), Event::CalculateMetrics);
 
             // SPDX-SnippetBegin
-            // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+            // SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
             // SPDX-License-Identifier: LicenseRef-SEL
 
             // Enterprise Edition license management
@@ -198,7 +209,7 @@ pub fn spawn_task_scheduler(inner: Arc<Inner>) {
         }
 
         // SPDX-SnippetBegin
-        // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+        // SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
         // SPDX-License-Identifier: LicenseRef-SEL
         // Metrics history
         #[cfg(feature = "enterprise")]
@@ -208,6 +219,8 @@ pub fn spawn_task_scheduler(inner: Arc<Inner>) {
         let mut next_metric_update = Instant::now();
         #[cfg(feature = "enterprise")]
         let mut license_retry = LICENSE_RETRY_MIN;
+        #[cfg(feature = "enterprise")]
+        let mut alert_run = AlertRun::Idle(AlertTracker::default());
 
         loop {
             tokio::time::sleep(queue.wake_up_time()).await;
@@ -310,9 +323,29 @@ pub fn spawn_task_scheduler(inner: Arc<Inner>) {
                         );
 
                         let server = server.clone();
+                        let node_peers = node_peers.clone();
                         tokio::spawn(async move {
                             if let Err(err) = server.registry().refresh_node_id_lease().await {
                                 trc::error!(err.details("Failed to renew node ID lease"));
+                            }
+                            if matches!(server.in_memory_store(), InMemoryStore::Local(_)) {
+                                match server.registry().renewed_peers(&node_peers).await {
+                                    Ok(hostnames) if !hostnames.is_empty() => {
+                                        trc::event!(
+                                            Cluster(ClusterEvent::InMemoryStoreNotShared),
+                                            NodeId = server.registry().node_id(),
+                                            Hostname = hostnames,
+                                            Details = concat!(
+                                                "Configure Stalwart Keep or Redis as the ",
+                                                "in-memory store on all nodes, and a coordinator"
+                                            ),
+                                        );
+                                    }
+                                    Ok(_) => {}
+                                    Err(err) => {
+                                        trc::error!(err.details("Failed to list node ID leases"));
+                                    }
+                                }
                             }
                         });
                     }
@@ -324,7 +357,7 @@ pub fn spawn_task_scheduler(inner: Arc<Inner>) {
                                 let otel = otel.clone();
 
                                 // SPDX-SnippetBegin
-                                // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+                                // SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
                                 // SPDX-License-Identifier: LicenseRef-SEL
                                 #[cfg(feature = "enterprise")]
                                 let is_enterprise = server.is_enterprise_edition();
@@ -368,7 +401,7 @@ pub fn spawn_task_scheduler(inner: Arc<Inner>) {
                             let elapsed = Instant::now();
                             if server.core.network.roles.metrics_calculate {
                                 // SPDX-SnippetBegin
-                                // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+                                // SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
                                 // SPDX-License-Identifier: LicenseRef-SEL
                                 #[cfg(feature = "enterprise")]
                                 if server.is_enterprise_edition() {
@@ -471,7 +504,7 @@ pub fn spawn_task_scheduler(inner: Arc<Inner>) {
                             }
 
                             // SPDX-SnippetBegin
-                            // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+                            // SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
                             // SPDX-License-Identifier: LicenseRef-SEL
                             #[cfg(feature = "enterprise")]
                             if server.is_enterprise_edition() {
@@ -570,7 +603,7 @@ pub fn spawn_task_scheduler(inner: Arc<Inner>) {
                     }
 
                     // SPDX-SnippetBegin
-                    // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+                    // SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
                     // SPDX-License-Identifier: LicenseRef-SEL
                     #[cfg(feature = "enterprise")]
                     Event::InternalMetrics => {
@@ -613,11 +646,27 @@ pub fn spawn_task_scheduler(inner: Arc<Inner>) {
                         queue
                             .schedule(Instant::now() + METRIC_ALERTS_INTERVAL, Event::AlertMetrics);
 
-                        let server = server.clone();
-                        tokio::spawn(async move {
-                            if let Some(messages) = server.process_alerts().await {
+                        let tracker = match std::mem::replace(
+                            &mut alert_run,
+                            AlertRun::Idle(AlertTracker::default()),
+                        ) {
+                            AlertRun::Idle(tracker) => Some(tracker),
+                            AlertRun::Running(handle) if handle.is_finished() => {
+                                Some(handle.await.unwrap_or_default())
+                            }
+                            running => {
+                                alert_run = running;
+                                None
+                            }
+                        };
+
+                        if let Some(mut tracker) = tracker {
+                            let server = server.clone();
+                            alert_run = AlertRun::Running(tokio::spawn(async move {
                                 use smtp::reporting::send::MtaReportSend;
 
+                                let (messages, pending) =
+                                    server.evaluate_alerts(&mut tracker).await;
                                 for message in messages {
                                     server
                                         .send_autogenerated(
@@ -629,8 +678,15 @@ pub fn spawn_task_scheduler(inner: Arc<Inner>) {
                                         )
                                         .await;
                                 }
-                            }
-                        });
+                                pending.deliver(&mut tracker).await;
+                                tracker
+                            }));
+                        } else {
+                            trc::event!(
+                                Telemetry(TelemetryEvent::AlertError),
+                                Details = "Skipped alert evaluation: the previous run is still in progress"
+                            );
+                        }
                     }
 
                     #[cfg(feature = "enterprise")]
@@ -740,7 +796,7 @@ pub fn spawn_task_scheduler(inner: Arc<Inner>) {
 }
 
 // SPDX-SnippetBegin
-// SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+// SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
 // SPDX-License-Identifier: LicenseRef-SEL
 #[cfg(feature = "enterprise")]
 const LICENSE_RETRY_MIN: Duration = Duration::from_secs(300);
@@ -824,7 +880,7 @@ impl Event {
             Event::CheckExternalPublicKeys => "checkExternalPublicKeys",
             Event::RenewNodeIdLease => "renewNodeIdLease",
             // SPDX-SnippetBegin
-            // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <info@stalwartlabs.com>
+            // SPDX-FileCopyrightText: 2020 Stalwart Labs <info@stalwartlabs.com>
             // SPDX-License-Identifier: LicenseRef-SEL
             #[cfg(feature = "enterprise")]
             Event::InternalMetrics => "internalMetrics",

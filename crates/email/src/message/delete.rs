@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
  * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
  */
@@ -9,7 +9,7 @@ use crate::message::messagedata::EmailMessageData;
 use crate::sieve::SeenIdHash;
 use crate::submission::{DeliveryResults, EmailSubmission};
 use common::{MessageStoreCache, Server, auth::ChangedBy, storage::index::ObjectIndexBuilder};
-use groupware::calendar::storage::ItipAutoExpunge;
+use groupware::calendar::notification::expunge::ItipAutoExpunge;
 use std::{future::Future, time::Duration};
 use store::write::key::DeserializeBigEndian;
 use store::write::{Archive, ArchiveBytes, IndexPropertyClass, SearchIndex, now};
@@ -69,6 +69,7 @@ impl EmailDeletion for Server {
         batch: &mut BatchBuilder,
         document_ids: RoaringBitmap,
     ) -> trc::Result<RoaringBitmap> {
+        let changed_by = self.charged_to(changed_by, account_id).await?;
         let cache = self
             .get_cached_messages(account_id)
             .await
@@ -104,7 +105,7 @@ impl EmailDeletion for Server {
             }
             let index_builder = ObjectIndexBuilder::<_, ()>::new();
             // SPDX-SnippetBegin
-            // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+            // SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
             // SPDX-License-Identifier: LicenseRef-SEL
             #[cfg(feature = "enterprise")]
             let index_builder = index_builder.with_tenant_id(changed_by.tenant_id);
@@ -278,7 +279,7 @@ impl EmailDeletion for Server {
         let changed_by = ChangedBy {
             account_id,
             // SPDX-SnippetBegin
-            // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+            // SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
             // SPDX-License-Identifier: LicenseRef-SEL
             #[cfg(feature = "enterprise")]
             tenant_id: self

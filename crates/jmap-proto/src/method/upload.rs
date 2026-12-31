@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
  * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
  */
@@ -9,7 +9,7 @@ use crate::{
     error::set::SetError,
     object::{AnyId, blob::BlobProperty},
     request::{
-        deserialize::{CowStr, DeserializeArguments, deserialize_request},
+        deserialize::{DeserializeArguments, deserialize_request},
         reference::MaybeIdReference,
     },
     response::Response,
@@ -18,7 +18,7 @@ use ahash::AHashMap;
 use encodify::base64::LENIENT;
 use serde::{Deserialize, Deserializer};
 use types::{blob::BlobId, id::Id};
-use utils::map::vec_map::VecMap;
+use utils::{map::vec_map::VecMap, text::CowStr};
 
 #[derive(Debug, Clone, Default)]
 pub struct BlobUploadRequest {

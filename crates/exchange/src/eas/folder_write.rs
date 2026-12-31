@@ -1,7 +1,7 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
- * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
+ * SPDX-License-Identifier: AGPL-3.0-only
  */
 
 use super::{
@@ -252,7 +252,7 @@ impl EasFolderWrite for Server {
             let Some(entry) = listed_entry(ctx, &tree, target.node) else {
                 return Ok(status(COMMAND, FolderStatus::NOT_FOUND));
             };
-            let removed = stored_subtree(&tree, entry.node).collect::<SmallVec<[FolderRef; 4]>>();
+            let removed = stored_subtree(&tree, entry.node).collect::<SmallVec<FolderRef, 4>>();
             (entry.node, removed)
         };
         if let Err(err) = self

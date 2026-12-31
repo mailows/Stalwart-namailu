@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
  * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
  */
@@ -154,7 +154,7 @@ impl AccountIndexer {
                             self.add_term(document_id, term, field_id);
                         }
                     }
-                    if let Some(stem) = token.stem {
+                    if let Some(stem) = token.stem() {
                         let term = stem_term(&stem, buf);
                         match document.add_term(term, field_id, false) {
                             TermAdmission::Rejected => return false,

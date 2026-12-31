@@ -1,7 +1,7 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
- * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
+ * SPDX-License-Identifier: AGPL-3.0-only
  */
 
 use std::borrow::Cow;
@@ -63,7 +63,7 @@ pub struct OofSettings<'a> {
     pub state: Option<u8>,
     pub start_time: Option<EasDateTime>,
     pub end_time: Option<EasDateTime>,
-    pub messages: SmallVec<[OofMessage<'a>; 3]>,
+    pub messages: SmallVec<OofMessage<'a>, 3>,
 }
 
 impl<'a> Value<'a> for OofSettings<'a> {

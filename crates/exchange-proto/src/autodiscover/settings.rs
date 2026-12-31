@@ -1,7 +1,7 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
- * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
+ * SPDX-License-Identifier: AGPL-3.0-only
  */
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -9,7 +9,6 @@ pub enum SettingKind {
     String,
     WebClientUrls,
     ProtocolConnections,
-    AlternateMailboxes,
     Unsupported,
 }
 
@@ -113,7 +112,7 @@ user_setting_names! {
     ExternalUMUrl: "ExternalUMUrl" = String,
     ExternalWebClientUrls: "ExternalWebClientUrls" = WebClientUrls,
     CrossOrganizationSharingEnabled: "CrossOrganizationSharingEnabled" = String,
-    AlternateMailboxes: "AlternateMailboxes" = AlternateMailboxes,
+    AlternateMailboxes: "AlternateMailboxes" = Unsupported,
     CasVersion: "CasVersion" = String,
     EwsSupportedSchemas: "EwsSupportedSchemas" = String,
     InternalPop3Connections: "InternalPop3Connections" = ProtocolConnections,

@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
  * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
  */
@@ -22,6 +22,8 @@ pub trait PresenceFlags: SerializableObject + IndexableAndSerializableObject {
 }
 
 pub trait RewritePresence: rkyv::Archive {
+    fn record_kinds(&mut self, kinds: MetadataKinds);
+
     fn rewrite_presence(
         current: &Archive<&Self::Archived>,
         kinds: MetadataKinds,
@@ -40,6 +42,10 @@ where
         + Send,
     for<'a> &'a T::Archived: IndexableObject,
 {
+    fn record_kinds(&mut self, kinds: MetadataKinds) {
+        self.set_metadata_kinds(kinds);
+    }
+
     fn rewrite_presence(
         current: &Archive<&T::Archived>,
         kinds: MetadataKinds,

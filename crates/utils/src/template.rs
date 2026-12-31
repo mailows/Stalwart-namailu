@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
  * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
  */
@@ -167,7 +167,12 @@ impl<T: FromStr + Eq + Hash + std::fmt::Debug> Template<T> {
                                 match sub_item {
                                     TemplateItem::Static(s) => result.push_str(s),
                                     TemplateItem::Variable { name, escape } => {
-                                        if let Some(variable) = entry.get(name) {
+                                        if let Some(variable) = entry.get(name).or_else(|| {
+                                            match variables.items.get(name) {
+                                                Some(Variable::Single(variable)) => Some(variable),
+                                                _ => None,
+                                            }
+                                        }) {
                                             if *escape {
                                                 html_escape(&mut result, variable.as_ref())
                                             } else {

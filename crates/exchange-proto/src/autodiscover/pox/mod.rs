@@ -1,7 +1,7 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
- * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
+ * SPDX-License-Identifier: AGPL-3.0-only
  */
 
 pub mod model;
@@ -12,9 +12,9 @@ use crate::xml::{Token, Tokenizer, XmlError, XmlErrorKind, tokenizer::NoName};
 use std::borrow::Cow;
 
 pub use model::{
-    AdAccount, AdUser, AltMailboxKind, AltMailboxTarget, AlternativeMailbox, AuthPackage,
-    Encryption, ExchangeProtocol, MailProtocol, MailboxAccess, OWA_AUTH_TEXT_MAX, OutlookRedirect,
-    OutlookResponse, OwaAuthMethods, OwaUrl, RpcBlocks, UrlPair, WebBlock, WebBlocks,
+    AdAccount, AdUser, AuthPackage, Encryption, ExchangeProtocol, MailProtocol, MailboxAccess,
+    OWA_AUTH_TEXT_MAX, OutlookRedirect, OutlookResponse, OwaAuthMethods, OwaUrl, RpcBlocks,
+    UrlPair, WebBlock, WebBlocks,
 };
 pub use write::{write_outlook_redirect, write_outlook_response, write_pox_error};
 

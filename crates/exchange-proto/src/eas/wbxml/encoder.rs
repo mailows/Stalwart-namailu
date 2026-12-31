@@ -1,7 +1,7 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
- * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
+ * SPDX-License-Identifier: AGPL-3.0-only
  */
 
 use super::{
@@ -29,7 +29,7 @@ pub struct Encoder {
     page: u8,
     pending: Option<usize>,
     inline_start: usize,
-    parts: SmallVec<[Part; 4]>,
+    parts: SmallVec<Part, 4>,
     version: ProtocolVersion,
     rejected: bool,
 }

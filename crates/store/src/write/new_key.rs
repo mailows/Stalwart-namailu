@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
  * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
  */
@@ -20,12 +20,18 @@ impl BatchCursor {
         key_buf: &mut Vec<u8>,
     ) -> bool {
         key_buf.clear();
-        class.serialize_into(key_buf, self.account_id, self.collection, 0, WITH_SUBSPACE);
+        class.serialize_into(
+            key_buf,
+            self.account_id(),
+            self.collection(),
+            0,
+            WITH_SUBSPACE,
+        );
         let len = key_buf.len();
         class.serialize_into(
             key_buf,
-            self.account_id,
-            self.collection,
+            self.account_id(),
+            self.collection(),
             u32::MAX,
             WITH_SUBSPACE,
         );

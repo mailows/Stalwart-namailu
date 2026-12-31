@@ -1,10 +1,10 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
  * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
  */
 
-use super::{Action, Error, Macros, Modification};
+use super::{Action, Error, Macros, MergeModifications, Modification};
 use crate::{
     core::{Session, SessionAddress, SessionData},
     inbound::{FilterResponse, milter::MilterClient},
@@ -22,7 +22,6 @@ use smtp_proto::{IntoString, request::parser::Rfc5321Parser};
 use std::{borrow::Cow, time::Instant};
 use tokio::io::{AsyncRead, AsyncWrite};
 use trc::MilterEvent;
-use utils::DomainPart;
 
 enum Interrupt {
     Accept,
@@ -73,20 +72,7 @@ impl<T: SessionStream> Session<T> {
                         Elapsed = time.elapsed(),
                     );
 
-                    if !modifications.is_empty() {
-                        // The message body can only be replaced once, so we need to remove
-                        // any previous replacements.
-                        if new_modifications
-                            .iter()
-                            .any(|m| matches!(m, Modification::ReplaceBody { .. }))
-                        {
-                            modifications
-                                .retain(|m| !matches!(m, Modification::ReplaceBody { .. }));
-                        }
-                        modifications.extend(new_modifications);
-                    } else {
-                        modifications = new_modifications;
-                    }
+                    modifications.merge(new_modifications);
                 }
                 Err(Interrupt::Action(action)) => {
                     trc::event!(
@@ -311,7 +297,7 @@ impl SessionData {
         modifications: Vec<Modification>,
         message: &AuthenticatedMessage<'_>,
     ) -> Option<Vec<u8>> {
-        let mut body = Vec::new();
+        let mut body: Option<Vec<u8>> = None;
         let mut headers = None;
         let original_headers = || {
             message
@@ -327,13 +313,7 @@ impl SessionData {
                     // Change sender
                     let sender = strip_brackets(&sender);
                     let address_lcase = sender.to_lowercase();
-                    let mut mail_from = SessionAddress {
-                        domain: address_lcase.domain_part().into(),
-                        address_lcase,
-                        address: sender,
-                        flags: 0,
-                        dsn_info: None,
-                    };
+                    let mut mail_from = SessionAddress::with_lcase(sender, address_lcase);
                     if !args.is_empty() {
                         args.push('\n');
                         match Rfc5321Parser::new(&mut args.as_bytes().iter())
@@ -363,13 +343,7 @@ impl SessionData {
                     let recipient = strip_brackets(&recipient);
                     if recipient.contains('@') {
                         let address_lcase = recipient.to_lowercase();
-                        let mut rcpt = SessionAddress {
-                            domain: address_lcase.domain_part().into(),
-                            address_lcase,
-                            address: recipient,
-                            flags: 0,
-                            dsn_info: None,
-                        };
+                        let mut rcpt = SessionAddress::with_lcase(recipient, address_lcase);
                         if !args.is_empty() {
                             args.push('\n');
                             match Rfc5321Parser::new(&mut args.as_bytes().iter())
@@ -400,10 +374,10 @@ impl SessionData {
                     self.rcpt_to.retain(|r| r.address_lcase != recipient);
                 }
                 Modification::ReplaceBody { value } => {
-                    if body.is_empty() {
-                        body = value;
-                    } else {
+                    if let Some(body) = &mut body {
                         body.extend(value);
+                    } else {
+                        body = Some(value);
                     }
                 }
                 Modification::AddHeader { name, value } => {
@@ -465,21 +439,15 @@ impl SessionData {
         }
 
         let Some(headers) = headers else {
-            return if !body.is_empty() {
+            return body.map(|body| {
                 let mut new_message = Vec::with_capacity(body.len() + message.raw_headers().len());
                 new_message.extend_from_slice(message.raw_headers());
                 new_message.extend(body);
-                Some(new_message)
-            } else {
-                None
-            };
+                new_message
+            });
         };
 
-        let new_body = if !body.is_empty() {
-            &body[..]
-        } else {
-            message.raw_body()
-        };
+        let new_body = body.as_deref().unwrap_or_else(|| message.raw_body());
         let mut new_message = Vec::with_capacity(
             new_body.len()
                 + headers

@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
  * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
  */
@@ -46,13 +46,7 @@ impl Token<'_> {
     }
 
     pub(crate) fn into_offset(self) -> std::result::Result<PartialDateTime, String> {
-        let mut dt = PartialDateTime::default();
-        dt.parse_zone(&mut self.text.iter().peekable());
-        if !dt.is_null() {
-            Ok(dt)
-        } else {
-            Err(self.into_string())
-        }
+        PartialDateTime::parse_offset(&self.text).ok_or_else(|| self.into_string())
     }
 
     pub(crate) fn into_float(self) -> std::result::Result<f64, String> {
@@ -256,6 +250,7 @@ impl PartialDateTime {
                         *value = Some(ch - b'0');
                     }
                 }
+                b':' if idx == 2 => {}
                 _ => {
                     if !ch.is_ascii_whitespace() {
                         return false;
@@ -265,6 +260,23 @@ impl PartialDateTime {
         }
 
         self.tz_hour.is_some()
+    }
+
+    pub(crate) fn parse_offset(input: &[u8]) -> Option<Self> {
+        let mut dt = Self::default();
+        let mut iter = input.iter().peekable();
+        let has_more = dt.parse_zone(&mut iter) && !iter.all(u8::is_ascii_whitespace);
+        (!has_more && !dt.is_null()).then_some(dt)
+    }
+
+    pub(crate) fn parse_complete(
+        input: &[u8],
+        parse: impl FnOnce(&mut Self, &mut Peekable<Iter<'_, u8>>),
+    ) -> Option<Self> {
+        let mut dt = Self::default();
+        let mut iter = input.iter().peekable();
+        parse(&mut dt, &mut iter);
+        (!dt.is_null() && iter.all(u8::is_ascii_whitespace)).then_some(dt)
     }
 
     pub fn is_null(&self) -> bool {
@@ -278,43 +290,18 @@ impl PartialDateTime {
             && self.tz_minute.is_none()
     }
 
-    #[inline(always)]
-    pub fn has_date(&self) -> bool {
-        self.year.is_some() && self.month.is_some() && self.day.is_some()
-    }
-
-    #[inline(always)]
-    pub fn has_time(&self) -> bool {
-        self.hour.is_some() && self.minute.is_some()
-    }
-
-    #[inline(always)]
-    pub fn has_zone(&self) -> bool {
-        self.tz_hour.is_some()
-    }
-
-    #[inline(always)]
-    pub fn has_date_and_time(&self) -> bool {
-        self.has_date() && self.has_time()
-    }
-
     fn to_datetime(&self) -> Option<DateTime> {
-        if self.has_date() && self.has_time() {
-            DateTime {
-                year: self.year.unwrap(),
-                month: self.month.unwrap(),
-                day: self.day.unwrap(),
-                hour: self.hour.unwrap(),
-                minute: self.minute.unwrap(),
-                second: self.second.unwrap_or_default(),
-                tz_before_gmt: self.tz_minus,
-                tz_hour: self.tz_hour.unwrap_or_default(),
-                tz_minute: self.tz_minute.unwrap_or_default(),
-            }
-            .into()
-        } else {
-            None
-        }
+        Some(DateTime {
+            year: self.year?,
+            month: self.month?,
+            day: self.day?,
+            hour: self.hour?,
+            minute: self.minute?,
+            second: self.second.unwrap_or_default(),
+            tz_before_gmt: self.tz_minus,
+            tz_hour: self.tz_hour.unwrap_or_default(),
+            tz_minute: self.tz_minute.unwrap_or_default(),
+        })
     }
 
     pub fn to_rfc3339(&self) -> Option<String> {

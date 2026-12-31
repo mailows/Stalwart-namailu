@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
  * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
  */
@@ -66,7 +66,7 @@ impl SpamFilterAnalyzeIp for Server {
                 } => (tokens, hidden_tokens.as_slice()),
                 TextPart::None => continue,
             };
-            ips.extend(tokens.iter().chain(hidden_tokens).filter_map(|t| {
+            ips.extend(tokens.addresses().chain(hidden_tokens).filter_map(|t| {
                 if let TokenType::IpAddr(ip) = t {
                     ip.ip.map(|ip| {
                         ElementLocation::new(

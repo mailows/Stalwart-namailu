@@ -1,7 +1,7 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
- * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
+ * SPDX-License-Identifier: AGPL-3.0-only
  */
 
 use super::{
@@ -46,6 +46,7 @@ const MISSING_REPLY: &str = "The internal and external replies must be set unles
 const BUSY: &str = "The OOF settings changed while they were being saved; retry the request.";
 const SCOPE_DENIED: &str = "The access token does not grant access to the OOF settings.";
 const REPLY_TOO_LONG: &str = "The OOF reply exceeds the maximum length.";
+const OUTSIDE_REPLY_REQUIRED: &str = "Automatic replies go to every sender, so the reply for people outside the organization must be set and sent unless OOF is disabled.";
 const DEFAULT_WINDOW_SECONDS: u64 = 86_400;
 const HOUR_SECONDS: u64 = 3_600;
 const OPEN_END_SECONDS: u64 = 4_102_444_800;
@@ -54,23 +55,34 @@ const OPEN_END_SECONDS: u64 = 4_102_444_800;
 enum OofError {
     InvalidDuration,
     MissingReply,
+    OutsideReplyRequired,
     ReplyTooLong,
 }
 
 impl OofError {
-    fn status(self) -> Status<'static> {
+    fn code(self) -> ResponseCode {
         match self {
-            OofError::InvalidDuration => Status::error(
-                ResponseCode::ErrorInvalidScheduledOofDuration,
-                INVALID_DURATION,
-            ),
-            OofError::MissingReply => {
-                Status::error(ResponseCode::ErrorInvalidUserOofSettings, MISSING_REPLY)
-            }
-            OofError::ReplyTooLong => {
-                Status::error(ResponseCode::ErrorInvalidUserOofSettings, REPLY_TOO_LONG)
+            OofError::InvalidDuration => ResponseCode::ErrorInvalidScheduledOofDuration,
+            OofError::MissingReply | OofError::OutsideReplyRequired | OofError::ReplyTooLong => {
+                ResponseCode::ErrorInvalidUserOofSettings
             }
         }
+    }
+
+    fn text(self) -> &'static str {
+        match self {
+            OofError::InvalidDuration => INVALID_DURATION,
+            OofError::MissingReply => MISSING_REPLY,
+            OofError::OutsideReplyRequired => OUTSIDE_REPLY_REQUIRED,
+            OofError::ReplyTooLong => REPLY_TOO_LONG,
+        }
+    }
+
+    fn is_fault(self) -> bool {
+        matches!(
+            self,
+            OofError::OutsideReplyRequired | OofError::ReplyTooLong
+        )
     }
 }
 
@@ -81,7 +93,7 @@ pub(crate) async fn get_user_oof_settings(
 ) -> trc::Result<HttpResponse> {
     let account_id = ctx.account.account_id;
     if !owns_address(server, &request.mailbox.address, account_id).await? {
-        return Ok(not_owner(ctx));
+        return Ok(oof_fault(ctx, ResponseCode::ErrorAccessDenied, NOT_OWNER));
     }
     let (status, settings) = if ctx.account.data_types.contains(DataType::VacationResponse) {
         let settings = oof_settings(
@@ -109,7 +121,7 @@ pub(crate) async fn set_user_oof_settings(
 ) -> trc::Result<HttpResponse> {
     let account_id = ctx.account.account_id;
     if !owns_address(server, &request.mailbox.address, account_id).await? {
-        return Ok(not_owner(ctx));
+        return Ok(oof_fault(ctx, ResponseCode::ErrorAccessDenied, NOT_OWNER));
     }
     let status = if !ctx.account.data_types.contains(DataType::VacationResponse)
         || !allows_write(
@@ -126,7 +138,8 @@ pub(crate) async fn set_user_oof_settings(
                     VacationWrite::Busy => Status::error(ResponseCode::ErrorServerBusy, BUSY),
                 }
             }
-            Err(err) => err.status(),
+            Err(err) if err.is_fault() => return Ok(oof_fault(ctx, err.code(), err.text())),
+            Err(err) => Status::error(err.code(), err.text()),
         }
     };
     let mut out = Vec::with_capacity(RESPONSE_CAPACITY);
@@ -150,18 +163,7 @@ fn oof_settings(vacation: Option<VacationView>, now: u64) -> OofSettings<'static
         (true, None, None) => OofState::Enabled,
         (true, ..) => OofState::Scheduled,
     };
-    let duration = match (vacation.from, vacation.to) {
-        (Some(from), Some(to)) => window(from, to),
-        (Some(from), None) => window(
-            from,
-            OPEN_END_SECONDS.max(from.saturating_add(DEFAULT_WINDOW_SECONDS)),
-        ),
-        (None, Some(to)) => window(
-            hour_floor(now).min(to.saturating_sub(DEFAULT_WINDOW_SECONDS)),
-            to,
-        ),
-        (None, None) => default_window(now),
-    };
+    let duration = oof_window(vacation.from, vacation.to, now);
     let message = Cow::<str>::Owned(vacation.reply);
     OofSettings {
         oof_state,
@@ -199,18 +201,29 @@ fn vacation_edit<'x>(
             VacationState::TimeBased { from, to }
         }
     };
-    let internal = reply_text(settings.internal_reply.as_ref());
+    let internal = reply_text(settings.internal_reply.as_ref())
+        .map(|body| VacationReply::new(body, ReplyFormat::Text, ReplyOrigin::Sniffed).body);
     let external = reply_text(settings.external_reply.as_ref());
-    if settings.oof_state != OofState::Disabled && (internal.is_none() || external.is_none()) {
-        return Err(OofError::MissingReply);
-    }
-    let reply = internal.or(external).map(|body| {
+    let reply = external.map(|body| {
         let mut reply = VacationReply::new(body, ReplyFormat::Text, ReplyOrigin::Sniffed);
         if reply.body.trim_start().starts_with('<') {
             reply.format = ReplyFormat::Html;
         }
         reply
     });
+    if settings.oof_state != OofState::Disabled {
+        if internal.is_none() || external.is_none() {
+            return Err(OofError::MissingReply);
+        }
+        if internal.is_some_and(|body| !body.trim().is_empty())
+            && (settings.external_audience == ExternalAudience::None
+                || reply
+                    .as_ref()
+                    .is_none_or(|reply| reply.body.trim().is_empty()))
+        {
+            return Err(OofError::OutsideReplyRequired);
+        }
+    }
     if reply
         .as_ref()
         .is_some_and(|reply| reply.body.len() >= MAX_REPLY_LEN)
@@ -229,6 +242,21 @@ fn reply_text<'x>(reply: Option<&'x ReplyBody<'_>>) -> Option<&'x str> {
 
 fn seconds(time: &DateTime) -> Option<u64> {
     u64::try_from(time.to_utc()?.0).ok()
+}
+
+pub(crate) fn oof_window(from: Option<u64>, to: Option<u64>, now: u64) -> TimeWindow {
+    match (from, to) {
+        (Some(from), Some(to)) => window(from, to),
+        (Some(from), None) => window(
+            from,
+            OPEN_END_SECONDS.max(from.saturating_add(DEFAULT_WINDOW_SECONDS)),
+        ),
+        (None, Some(to)) => window(
+            hour_floor(now).min(to.saturating_sub(DEFAULT_WINDOW_SECONDS)),
+            to,
+        ),
+        (None, None) => default_window(now),
+    }
 }
 
 fn window(from: u64, to: u64) -> TimeWindow {
@@ -255,14 +283,14 @@ fn utc(seconds: u64) -> DateTime {
     DateTime::utc(UtcSeconds(i64::try_from(seconds).unwrap_or(i64::MAX)))
 }
 
-fn not_owner(ctx: &EwsContext) -> HttpResponse {
+fn oof_fault(ctx: &EwsContext, code: ResponseCode, text: &'static str) -> HttpResponse {
     let mut out = Vec::with_capacity(RESPONSE_CAPACITY);
     write_fault(
         &mut out,
         &ctx.version,
         &Fault {
-            code: ResponseCode::ErrorAccessDenied,
-            text: Cow::Borrowed(NOT_OWNER),
+            code,
+            text: Cow::Borrowed(text),
             line: None,
             message_xml: None,
         },

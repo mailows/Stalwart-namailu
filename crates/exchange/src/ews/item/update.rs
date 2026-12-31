@@ -1,7 +1,7 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
- * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
+ * SPDX-License-Identifier: AGPL-3.0-only
  */
 
 use super::{
@@ -12,11 +12,13 @@ use super::{
     edit::{CarriedEdit, EditRound, Edited, commit_edits, write_carried},
     id_only,
     props::{ItemProp, is_carried, is_ignored_tag},
+    readable_item,
+    send::{copy_destination, send_one},
     writable_mail,
 };
 use crate::{
     eas::convert::flag::{
-        FLAG_FOLLOW_UP, FLAG_STATUS_ACTIVE, FLAG_STATUS_COMPLETE, FlagKeys, LastVerb,
+        FLAG_FOLLOW_UP, FLAG_STATUS_ACTIVE, FLAG_STATUS_COMPLETE, FlagKeys, LastVerb, StoredFlags,
     },
     ews::{
         calendar::{
@@ -39,10 +41,12 @@ use crate::{
     },
     mail::{AccountCategories, CategoryOutcome, FlagEdit, FlagOutcome},
     mapi::emsmdb::message::object_row::encode_key,
+    receipt::{ReceiptAction, ReceiptBatch, ReceiptKind, may_send_receipts, receipt_pending},
+    store::object::StoredPlacement,
 };
 use ahash::AHashSet;
 use common::{Server, config::mailstore::limits::EmailLimits};
-use email::cache::email::MessageCacheAccess;
+use email::cache::{MessageCacheFetch, email::MessageCacheAccess, mailbox::MailboxCacheAccess};
 use exchange_proto::{
     common::time::UtcSeconds,
     eas::{commands::appdata::email::EmailFlag, types::EasDateTime},
@@ -68,7 +72,7 @@ use http_proto::HttpResponse;
 use smallvec::SmallVec;
 use std::{borrow::Cow, slice};
 use store::{roaring::RoaringBitmap, write::now};
-use types::collection::Collection;
+use types::{collection::Collection, keyword::DRAFT, special_use::SpecialUse};
 
 pub(super) const VERB_REPLY_TO_SENDER: i64 = 102;
 pub(super) const VERB_REPLY_TO_ALL: i64 = 103;
@@ -77,7 +81,7 @@ pub(super) const FLAG_STATUS_FLAGGED: i64 = 2;
 pub(super) const FLAG_STATUS_COMPLETED: i64 = 1;
 const SECONDS_PER_MINUTE: i64 = 60;
 
-pub(super) type CategoryNames<'x> = SmallVec<[&'x str; 8]>;
+pub(super) type CategoryNames<'x> = SmallVec<&'x str, 8>;
 
 #[derive(Debug, Default)]
 pub(crate) enum CategoryEdit<'x> {
@@ -89,6 +93,7 @@ pub(crate) enum CategoryEdit<'x> {
 
 struct FlagPlan {
     item: MailItem,
+    identity: StoredPlacement,
     flags: FlagEdit,
     expected_change: Option<u64>,
     carried: Vec<CarriedEdit>,
@@ -108,6 +113,7 @@ enum Planned<'x> {
     Task(GroupwarePlan<'x>),
     Event(GroupwarePlan<'x>, EventScope),
     Failed(ItemError),
+    Refused(Status<'static>),
 }
 
 pub(crate) async fn update_item(
@@ -117,21 +123,25 @@ pub(crate) async fn update_item(
     request: &UpdateItem<'_>,
 ) -> trc::Result<HttpResponse> {
     let account_id = ctx.account.account_id;
-    let save_only = request
-        .message_disposition
-        .is_none_or(|disposition| disposition == MessageDisposition::SaveOnly);
+    let saves_copy = match request.message_disposition {
+        None | Some(MessageDisposition::SaveOnly) => None,
+        Some(MessageDisposition::SendOnly) => Some(false),
+        Some(MessageDisposition::SendAndSaveCopy) => Some(true),
+    };
     let never_overwrite = request.conflict_resolution == ConflictResolution::NeverOverwrite;
     let limits = &server.core.email.limits;
     let max_object_size = server.core.exchange.max_object_size;
     let ids = EmailIds::load(server, ctx).await?;
+    let mut classes = Vec::new();
     let mut seen = RoaringBitmap::new();
     let mut seen_contacts = RoaringBitmap::new();
     let mut seen_tasks = RoaringBitmap::new();
     let mut seen_events = AHashSet::new();
-    let planned = request
+    let mut planned = request
         .item_changes
         .iter()
-        .map(|update| {
+        .enumerate()
+        .map(|(index, update)| {
             let groupware = match EventTarget::decode(&update.id) {
                 Some(EventTarget::Master(account, event)) => {
                     Some((GroupwareKind::Event, account, event, EventScope::Master))
@@ -179,7 +189,6 @@ pub(crate) async fn update_item(
                 Err(err) => return Planned::Failed(err),
             };
             let (flags, categories, content, mut carried) = match item_edit(&update.changes) {
-                Ok(_) if !save_only => return Planned::Failed(ItemError::Unsupported),
                 Ok(edit) => edit,
                 Err(err) => return Planned::Failed(err),
             };
@@ -198,6 +207,9 @@ pub(crate) async fn update_item(
             }) {
                 return Planned::Failed(ItemError::TooLarge);
             }
+            if let Some(class) = content.class() {
+                classes.push((index, item, class));
+            }
             let expected_change = never_overwrite
                 .then(|| expected_change(&update.id))
                 .flatten();
@@ -205,6 +217,7 @@ pub(crate) async fn update_item(
                 (true, categories) => Planned::Flags(
                     FlagPlan {
                         item,
+                        identity: ids.placement(item),
                         flags,
                         expected_change,
                         carried,
@@ -224,34 +237,138 @@ pub(crate) async fn update_item(
             }
         })
         .collect::<Vec<_>>();
+    if !classes.is_empty() {
+        let cache = server.get_cached_messages(account_id).await?;
+        let documents = classes
+            .iter()
+            .map(|(_, item, _)| item.document_id)
+            .collect();
+        let stored = StoredFlags::load(server, ids.exchange(), account_id, &documents).await?;
+        for (index, item, class) in classes {
+            let Some(entry) = planned.get_mut(index) else {
+                continue;
+            };
+            if let Err(err) = readable_item(ctx, &cache, item) {
+                *entry = Planned::Failed(err);
+            } else if stored
+                .get(item.document_id)
+                .and_then(|mail| mail.message_class.as_deref())
+                .is_none_or(|stored| !stored.eq_ignore_ascii_case(class))
+            {
+                *entry = Planned::Failed(ItemError::ObjectTypeChanged);
+            }
+        }
+    }
 
-    let categories = AccountCategories::new(ids.exchange());
+    let mut copy_to = None;
+    if let Some(saves_copy) = saves_copy
+        && planned.iter().any(is_mail)
+    {
+        let destination = if !ctx.access.sends_as_owner() {
+            Err(ItemError::Forbidden.status())
+        } else if saves_copy {
+            copy_destination(server, ctx, request.saved_item_folder_id.as_ref())
+                .await?
+                .map(Some)
+        } else {
+            Ok(None)
+        };
+        let mut named = RoaringBitmap::new();
+        let mut repeated = RoaringBitmap::new();
+        for update in &request.item_changes {
+            if let Ok(item) = ids.decode(ctx, &update.id)
+                && !named.insert(item.document_id)
+            {
+                repeated.insert(item.document_id);
+            }
+        }
+        let cache = server.get_cached_messages(account_id).await?;
+        for entry in &mut planned {
+            let (document_id, expected_change) = match entry {
+                Planned::Flags(plan, _) => (plan.item.document_id, plan.expected_change),
+                Planned::Draft(item, edit, _) => (item.document_id, edit.expected_change),
+                _ => continue,
+            };
+            if let Err(status) = &destination {
+                *entry = Planned::Refused(status.clone());
+            } else if repeated.contains(document_id) {
+                *entry = Planned::Failed(ItemError::Duplicate);
+            } else if let Some(data) = cache.message_data(document_id) {
+                if data.keywords & (1 << DRAFT) == 0 {
+                    *entry = Planned::Failed(ItemError::Unsupported);
+                } else if expected_change.is_some_and(|change_id| change_id != data.change_id) {
+                    *entry = Planned::Failed(ItemError::Stale);
+                }
+            }
+        }
+        copy_to = destination.unwrap_or_default();
+    }
+    let sends = saves_copy.is_some() && planned.iter().any(is_mail);
+
+    let mut receipts = if may_send_receipts(caller.access_token, account_id)
+        && planned.iter().any(reads)
+    {
+        let cache = server.get_cached_messages(account_id).await?;
+        let junk_id = cache
+            .mailbox_by_role(&SpecialUse::Junk)
+            .map(|mailbox| mailbox.document_id);
+        let candidates = planned
+            .iter()
+            .filter_map(|entry| match entry {
+                Planned::Flags(plan, _)
+                    if plan.flags.read == Some(true) && Some(plan.item.mailbox_id) != junk_id =>
+                {
+                    Some(plan.item.document_id)
+                }
+                _ => None,
+            })
+            .filter(|document_id| {
+                cache
+                    .email_by_id(document_id)
+                    .is_some_and(|item| receipt_pending(item.keywords()))
+            })
+            .collect::<SmallVec<u32, 8>>();
+        let action = if request.suppress_read_receipts.unwrap_or(false) {
+            ReceiptAction::Clear
+        } else {
+            ReceiptAction::Send
+        };
+        ReceiptBatch::resolve(action, server, ids.exchange(), account_id, &candidates).await
+    } else {
+        ReceiptBatch::default()
+    };
     let committed = if planned
         .iter()
         .any(|entry| matches!(entry, Planned::Flags(..)))
     {
         Some(
-            commit_edits(
-                server,
-                caller,
-                account_id,
-                &planned,
-                |round, entry| match entry {
-                    Planned::Flags(plan, edit) => {
-                        plan_flags(round, ctx, limits, categories, plan, edit)
-                    }
-                    Planned::Draft(..)
-                    | Planned::Contact(_)
-                    | Planned::Task(_)
-                    | Planned::Event(..)
-                    | Planned::Failed(_) => Ok(Ok(Edited::Done)),
-                },
-            )
+            commit_edits(server, ctx, caller, &planned, |round, entry| match entry {
+                Planned::Flags(plan, edit) => plan_flags(round, ctx, limits, plan, edit, &receipts),
+                Planned::Draft(..)
+                | Planned::Contact(_)
+                | Planned::Task(_)
+                | Planned::Event(..)
+                | Planned::Failed(_)
+                | Planned::Refused(_) => Ok(Ok(Edited::Done)),
+            })
             .await?,
         )
     } else {
         None
     };
+
+    if let Some(committed) = &committed {
+        receipts
+            .send(
+                server,
+                &caller.session.instance,
+                account_id,
+                caller.session.session_id,
+                ReceiptKind::Displayed,
+                &committed.receipts,
+            )
+            .await;
+    }
 
     let contacts = if planned
         .iter()
@@ -297,7 +414,7 @@ pub(crate) async fn update_item(
     let mut results = Vec::with_capacity(planned.len());
     let mut sent = SentFolder::new(None);
     for (position, entry) in planned.iter().enumerate() {
-        results.push(match entry {
+        let result = match entry {
             Planned::Flags(plan, _) => match (&committed, flag_outcomes.get(position)) {
                 (Some(committed), Some(outcome)) => {
                     match outcome.map(|edited| committed.change_id_of(edited)) {
@@ -309,47 +426,60 @@ pub(crate) async fn update_item(
                                 server,
                                 caller,
                                 account_id,
-                                plan.item,
+                                plan.identity,
                                 expected,
                                 &plan.carried,
                             )
                             .await?
                             {
-                                Ok(Some(change_id)) => {
-                                    Ok(Some(id_only(ids.item_id(plan.item, change_id))))
-                                }
+                                Ok(Some(change_id)) => Ok(Some(id_only(ids.identity_item_id(
+                                    plan.identity.container,
+                                    plan.identity.item,
+                                    change_id,
+                                )))),
                                 Ok(None) => Ok(placed.map(|(item, change_id)| {
-                                    id_only(ids.item_id(item, change_id))
+                                    id_only(committed.ids.item_id(item, change_id))
                                 })),
                                 Err(err) => Err(err),
                             }
                         }
                         placed => placed.map(|placed| {
-                            placed.map(|(item, change_id)| id_only(ids.item_id(item, change_id)))
+                            placed.map(|(item, change_id)| {
+                                id_only(committed.ids.item_id(item, change_id))
+                            })
                         }),
                     }
                 }
                 _ => Err(ItemError::Conflict),
             },
             Planned::Draft(item, edit, category_edit) => {
-                match rewrite_draft(server, ctx, caller, *item, &[], &[], edit).await? {
+                let identity = ids.placement(*item);
+                match rewrite_draft(server, ctx, caller, identity, &[], &[], edit).await? {
                     Ok(rewritten) if matches!(category_edit, CategoryEdit::Keep) => {
                         Ok(Some(id_only(rewritten.root_id(&ids))))
                     }
                     Ok(rewritten) => {
                         let plan = FlagPlan {
                             item: rewritten.item(),
+                            identity,
                             flags: FlagEdit::default(),
                             expected_change: None,
                             carried: Vec::new(),
                         };
                         let committed = commit_edits(
                             server,
+                            ctx,
                             caller,
-                            account_id,
                             slice::from_ref(&plan),
                             |round, plan| {
-                                plan_flags(round, ctx, limits, categories, plan, category_edit)
+                                plan_flags(
+                                    round,
+                                    ctx,
+                                    limits,
+                                    plan,
+                                    category_edit,
+                                    &ReceiptBatch::default(),
+                                )
                             },
                         )
                         .await?;
@@ -412,7 +542,25 @@ pub(crate) async fn update_item(
                 _ => Err(ItemError::NotFound),
             },
             Planned::Failed(err) => Err(*err),
-        });
+            Planned::Refused(status) => {
+                results.push(Err(status.clone()));
+                continue;
+            }
+        };
+        results.push(result.map_err(ItemError::status));
+    }
+    if sends {
+        let mut sent = RoaringBitmap::new();
+        for ((update, entry), result) in request.item_changes.iter().zip(&planned).zip(&mut results)
+        {
+            if result.is_ok() && is_mail(entry) {
+                *result = Box::pin(send_one(
+                    server, ctx, caller, &update.id, copy_to, &mut sent,
+                ))
+                .await?
+                .map(|()| None);
+            }
+        }
     }
 
     let mut out = Vec::with_capacity(RESPONSE_CAPACITY);
@@ -426,23 +574,30 @@ pub(crate) async fn update_item(
                     conflict_count: Some(0),
                 }),
             }),
-            Err(err) => messages.message(&MessageResult::<UpdateItemMessage> {
-                status: err.status(),
-                body: None,
-            }),
+            Err(status) => {
+                messages.message(&MessageResult::<UpdateItemMessage> { status, body: None })
+            }
         }
     }
     messages.finish();
     Ok(ews_response(out))
 }
 
+fn is_mail(entry: &Planned<'_>) -> bool {
+    matches!(entry, Planned::Flags(..) | Planned::Draft(..))
+}
+
+fn reads(entry: &Planned<'_>) -> bool {
+    matches!(entry, Planned::Flags(plan, _) if plan.flags.read == Some(true))
+}
+
 fn plan_flags(
     round: &mut EditRound<'_>,
     ctx: &EwsContext,
     limits: &EmailLimits,
-    categories: AccountCategories<'_>,
     plan: &FlagPlan,
     edit: &CategoryEdit<'_>,
+    receipts: &ReceiptBatch,
 ) -> trc::Result<Result<Edited, ItemError>> {
     let write = if plan.carried.is_empty()
         && matches!(edit, CategoryEdit::Keep)
@@ -455,7 +610,7 @@ fn plan_flags(
     } else {
         MailWrite::Edit
     };
-    let item = match writable_mail(ctx, round.cache, plan.item, write) {
+    let item = match writable_mail(ctx, round.cache, round.current(plan.identity), write) {
         Ok(item) => item,
         Err(err) => return Ok(Err(err)),
     };
@@ -466,12 +621,16 @@ fn plan_flags(
     else {
         return Ok(Err(ItemError::NotFound));
     };
+    let mut flags = plan.flags;
+    flags.mdn_sent = (flags.read == Some(true) && receipts.wants(item.document_id, data.keywords))
+        .then_some(true);
     let stale = plan
         .expected_change
         .is_some_and(|change_id| change_id != data.change_id);
     if stale && !round.planned_before(item.document_id) {
         return Ok(Err(ItemError::Stale));
     }
+    let categories = AccountCategories::new(round.ids.exchange());
     let current;
     let merged;
     let names: &[&str] = match edit {
@@ -479,7 +638,7 @@ fn plan_flags(
         CategoryEdit::Append(added) => {
             current = categories
                 .resolve(&data.keywords_extra)
-                .collect::<SmallVec<[_; 8]>>();
+                .collect::<SmallVec<_, 8>>();
             merged = current
                 .iter()
                 .map(AsRef::as_ref)
@@ -494,16 +653,23 @@ fn plan_flags(
             if let Err(err) = round.claim(item.document_id) {
                 return Ok(Err(err));
             }
-            return Ok(
-                match round
+            let mut outcome = round
+                .edits
+                .set_flags(limits, item.document_id, &data, flags)?;
+            if outcome == FlagOutcome::KeywordLimit && flags.mdn_sent.is_some() {
+                flags.mdn_sent = None;
+                outcome = round
                     .edits
-                    .set_flags(limits, item.document_id, &data, plan.flags)?
-                {
-                    FlagOutcome::Changed => Ok(Edited::Written(item)),
-                    FlagOutcome::Unchanged => Ok(Edited::Unchanged(item, data.change_id)),
-                    FlagOutcome::KeywordLimit => Err(ItemError::KeywordLimit),
-                },
-            );
+                    .set_flags(limits, item.document_id, &data, flags)?;
+            }
+            if outcome == FlagOutcome::Changed && flags.mdn_sent.is_some() {
+                round.receipts.push(item.document_id);
+            }
+            return Ok(match outcome {
+                FlagOutcome::Changed => Ok(Edited::Written(item)),
+                FlagOutcome::Unchanged => Ok(Edited::Unchanged(item, data.change_id)),
+                FlagOutcome::KeywordLimit => Err(ItemError::KeywordLimit),
+            });
         }
     };
     if stale
@@ -524,23 +690,32 @@ fn plan_flags(
     if let Err(err) = round.claim(item.document_id) {
         return Ok(Err(err));
     }
-    Ok(
-        match round.edits.set_categories(
+    let mut outcome =
+        round
+            .edits
+            .set_categories(limits, item.document_id, &data, flags, names, categories)?;
+    if outcome == CategoryOutcome::KeywordLimit && flags.mdn_sent.is_some() {
+        flags.mdn_sent = None;
+        outcome = round.edits.set_categories(
             limits,
             item.document_id,
             &data,
-            plan.flags,
+            flags,
             names,
             categories,
-        )? {
-            CategoryOutcome::Changed => Ok(Edited::Written(item)),
-            CategoryOutcome::Renamed | CategoryOutcome::Unchanged => {
-                Ok(Edited::Unchanged(item, data.change_id))
-            }
-            CategoryOutcome::KeywordLimit => Err(ItemError::KeywordLimit),
-            CategoryOutcome::InvalidName => Err(ItemError::CategoryInvalid),
-        },
-    )
+        )?;
+    }
+    if outcome == CategoryOutcome::Changed && flags.mdn_sent.is_some() {
+        round.receipts.push(item.document_id);
+    }
+    Ok(match outcome {
+        CategoryOutcome::Changed => Ok(Edited::Written(item)),
+        CategoryOutcome::Renamed | CategoryOutcome::Unchanged => {
+            Ok(Edited::Unchanged(item, data.change_id))
+        }
+        CategoryOutcome::KeywordLimit => Err(ItemError::KeywordLimit),
+        CategoryOutcome::InvalidName => Err(ItemError::CategoryInvalid),
+    })
 }
 
 impl<'x> CategoryEdit<'x> {
@@ -725,7 +900,7 @@ fn extended_edit(
     uri: &ExtendedFieldUri<'_>,
     value: Option<&Item<'_>>,
 ) -> Result<(), ItemError> {
-    let prop = match ItemProp::of_extended(uri) {
+    let prop = match ItemProp::of_extended(uri).filter(|(_, prop)| !prop.is_computed()) {
         Some((_, prop)) => prop,
         None if is_ignored_tag(&uri.target) => return Ok(()),
         None => {

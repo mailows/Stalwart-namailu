@@ -1,7 +1,7 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
- * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
+ * SPDX-License-Identifier: AGPL-3.0-only
  */
 
 use super::{ContainerClass, FolderNode, SpecialFolder};
@@ -158,6 +158,14 @@ impl FolderTree {
             .iter()
             .find(|(special, _)| *special == folder)
             .and_then(|&(_, pos)| self.entries.get(pos as usize))
+    }
+
+    pub fn special_of(&self, entry: &FolderEntry) -> Option<SpecialFolder> {
+        entry.special.or_else(|| {
+            self.special(SpecialFolder::Archive)
+                .filter(|archive| archive.node == entry.node)
+                .map(|_| SpecialFolder::Archive)
+        })
     }
 
     pub fn children(&self, node: FolderNode) -> impl Iterator<Item = &FolderEntry> {
@@ -328,6 +336,7 @@ pub(crate) struct TreeBuilder {
     virtual_deletions: Vec<(u32, u64)>,
     virtual_modified: Vec<(u32, u64)>,
     search_scopes: Vec<(FolderNode, FolderNode)>,
+    plain_archive: Option<FolderNode>,
 }
 
 const _: () = assert!(SpecialFolder::ALL.len() <= u32::BITS as usize);
@@ -340,6 +349,7 @@ impl TreeBuilder {
             virtual_deletions: Vec::new(),
             virtual_modified: Vec::new(),
             search_scopes: Vec::new(),
+            plain_archive: None,
         }
     }
 
@@ -366,15 +376,13 @@ impl TreeBuilder {
         });
     }
 
-    pub fn adopt_or_push_special(
+    fn unclaimed_mailbox(
         &mut self,
         folder: SpecialFolder,
         parent: FolderNode,
-        change_id: u64,
-    ) -> FolderNode {
+    ) -> Option<&mut PendingFolder> {
         let name = folder.display_name();
-        let adopted = self
-            .pending
+        self.pending
             .iter_mut()
             .filter(|pending| {
                 pending.special.is_none()
@@ -388,13 +396,37 @@ impl TreeBuilder {
                 }) => Some((id, pending)),
                 FolderNode::Stored(_) | FolderNode::Special(_) => None,
             })
-            .min_by_key(|(id, _)| *id);
-        match adopted {
-            Some((_, pending)) => {
+            .min_by_key(|(id, _)| *id)
+            .map(|(_, pending)| pending)
+    }
+
+    pub fn find_plain_archive(&mut self) {
+        if !self.has_special(SpecialFolder::Archive) {
+            self.plain_archive = self
+                .unclaimed_mailbox(
+                    SpecialFolder::Archive,
+                    FolderNode::Special(SpecialFolder::IpmSubtree),
+                )
+                .map(|pending| pending.node);
+        }
+    }
+
+    pub fn adopt_or_push_special(
+        &mut self,
+        folder: SpecialFolder,
+        parent: FolderNode,
+        change_id: u64,
+    ) -> FolderNode {
+        match self.unclaimed_mailbox(folder, parent) {
+            Some(pending) => {
                 pending.special = Some(folder);
-                pending.class = folder.class();
+                let class = folder.class();
+                if !class.as_str().is_empty() {
+                    pending.class = class;
+                }
+                let node = pending.node;
                 self.specials |= folder.bit();
-                pending.node
+                node
             }
             None => {
                 self.push_special_under(folder, parent, change_id);
@@ -417,6 +449,22 @@ impl TreeBuilder {
 
     pub fn has_special(&self, folder: SpecialFolder) -> bool {
         self.specials & folder.bit() != 0
+    }
+
+    pub fn push_special_beneath(
+        &mut self,
+        folder: SpecialFolder,
+        parent: SpecialFolder,
+        change_id: u64,
+    ) {
+        if let Some(node) = self
+            .pending
+            .iter()
+            .find(|pending| pending.special == Some(parent))
+            .map(|pending| pending.node)
+        {
+            self.push_special_under(folder, node, change_id);
+        }
     }
 
     pub fn build(self, version: HierarchyVersion) -> FolderTree {
@@ -495,6 +543,12 @@ impl TreeBuilder {
         let end = u32::try_from(tree.entries.len()).unwrap_or(u32::MAX);
         for top in open.into_iter().rev() {
             close(&mut tree.entries, top, end);
+        }
+        if let Some(position) = self
+            .plain_archive
+            .and_then(|node| tree.index.get(&node).copied())
+        {
+            tree.specials.push((SpecialFolder::Archive, position));
         }
         for (search, scope) in self.search_scopes {
             let kinds = tree.scope_kinds(scope);

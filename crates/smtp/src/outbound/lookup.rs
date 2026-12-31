@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
  * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
  */
@@ -181,8 +181,8 @@ impl DnsLookup for Server {
         };
 
         if !remote_ips.is_empty() {
-            if !remote_host.allow_loopback() && remote_ips.iter().any(|ip| ip.is_loopback()) {
-                remote_ips.retain(|ip| !ip.is_loopback());
+            if remote_ips.iter().any(|ip| !remote_host.allows_ip(ip)) {
+                remote_ips.retain(|ip| remote_host.allows_ip(ip));
                 if remote_ips.is_empty() {
                     return Err(Status::PermanentFailure(Box::new(ErrorDetails {
                         entity: remote_host.hostname().into(),

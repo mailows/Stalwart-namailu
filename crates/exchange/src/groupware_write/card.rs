@@ -1,14 +1,14 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
- * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
+ * SPDX-License-Identifier: AGPL-3.0-only
  */
 
 use calcard::vcard::{VCard, VCardEntry, VCardProperty, VCardValue};
 use common::{GroupwareResources, Server};
-use groupware::{SizeWriter, contact::write::CardWriteError};
+use groupware::{SizeWriter, contact::writer::CardWriteError};
 use registry::schema::enums::StorageQuota;
-use smallvec::smallvec;
+use smallvec::SmallVec;
 use store::rand::{self, RngExt};
 use trc::{EventType, LimitEvent, StoreEvent};
 
@@ -78,7 +78,7 @@ pub fn new_card(uid: String) -> VCard {
             group: None,
             name: VCardProperty::Uid,
             params: Vec::new(),
-            values: smallvec![VCardValue::Text(uid)],
+            values: SmallVec::from([VCardValue::Text(uid)]),
         }],
     }
 }

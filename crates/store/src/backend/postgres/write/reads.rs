@@ -1,12 +1,13 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
  * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
  */
 
 use super::{
-    CommitError, Write,
+    CommitError,
     flight::{StatementId, StatementKind, Transaction},
+    plan::Write,
 };
 use crate::{
     Shape, Subspace, WITH_SUBSPACE,

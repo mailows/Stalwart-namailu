@@ -1,17 +1,19 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
- * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
+ * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+use calcard::common::timezone::Tz;
 use common::{Server, auth::AccountCache};
 use exchange_proto::{
     common::Guid,
     ids::{
         ReplGuid,
-        essdn::{DnKind, LegacyDn, OrgDn, ParsedDn, parse_dn},
+        essdn::{DnKind, LegacyDn, OrgDn, ParsedDn, organization_rdn, parse_dn},
     },
 };
+use groupware::calendar::working_hours::{ResolveTz, WorkingHoursHandler};
 use store::blake3;
 
 pub const ORG_DN: &str = "Stalwart";
@@ -67,6 +69,10 @@ pub fn org_dn() -> Option<OrgDn> {
     OrgDn::new(ORG_DN)
 }
 
+pub fn is_org_dn(dn: &[u8]) -> bool {
+    organization_rdn(dn).is_some_and(|org| org.eq_ignore_ascii_case(ORG_DN.as_bytes()))
+}
+
 const LIST_DN_TAG: u64 = 1 << 32;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -100,6 +106,11 @@ pub fn directory_dn(principal: DirectoryRef, primary_address: &str) -> Option<Le
         .split_once('@')
         .map_or(primary_address, |(local, _)| local);
     org_dn().map(|org| LegacyDn::for_principal(&org, DnKind::Recipient, principal.dn_id(), tail))
+}
+
+pub fn home_mdb_dn(principal: DirectoryRef, primary_address: &str) -> Option<LegacyDn> {
+    let (_, domain) = primary_address.rsplit_once('@')?;
+    LegacyDn::home_mdb(&org_dn()?, principal.dn_id(), domain)
 }
 
 pub fn principal_from_dn(dn: &[u8]) -> Option<u32> {
@@ -137,6 +148,13 @@ pub(crate) async fn primary_address(
         }
     }
     Ok(None)
+}
+
+pub(crate) async fn account_zone(server: &Server, account_id: u32) -> trc::Result<Tz> {
+    server
+        .account_time_zone(account_id)
+        .await
+        .map(ResolveTz::resolve_tz)
 }
 
 #[cfg(all(test, stalwart_tests))]

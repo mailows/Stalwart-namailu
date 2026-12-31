@@ -1,10 +1,11 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
- * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
+ * SPDX-License-Identifier: AGPL-3.0-only
  */
 
 pub mod book;
+pub mod organization;
 pub mod page;
 pub mod props;
 pub mod scan;
@@ -12,7 +13,7 @@ pub mod table;
 pub mod templates;
 
 use super::{
-    http::{CookieSet, Envelope, Expiration, Reply, endpoint_path},
+    http::{Envelope, Expiration, Reply, endpoint_path},
     session::{
         LockOutcome, SESSION_TTL_SECS, SessionKey, SessionKind, SessionLock, SessionState,
         connect_allowed, delete_session, load_session, save_session,
@@ -20,9 +21,8 @@ use super::{
     text::decode_text,
 };
 use crate::{
-    access::restrict_data_types,
     autodiscover::{Endpoints, MailboxAddress, resolve_mailbox},
-    identity::{deployment_guid, directory_ref_from_dn},
+    identity::{deployment_guid, directory_ref_from_dn, is_org_dn},
 };
 use book::{AbEntry, Book, BookError, ResourceDetail};
 use common::{Server, auth::AccessToken};
@@ -56,7 +56,8 @@ use exchange_proto::{
         restriction::{Restriction, RestrictionBytes},
     },
 };
-use page::{AbKind, Anchor, Page, RowKey, RowRef, Seek, fold};
+use organization::Organization;
+use page::{AbKind, Anchor, Page, RowKey, RowRef, Seek, sort_key};
 use props::{
     AbValue, DEFAULT_COLUMNS, EntryIdForm, all_tags, as_string8, entry_tags, resource_detail,
 };
@@ -67,8 +68,8 @@ use store::{
     write::{Archive, ArchiveBytes, ArchiveCompression, Archiver, now},
 };
 use table::{
-    Matcher, NameKind, PendingName, ROOMS_CONTAINER, ROOMS_CONTAINER_DN, Resolution,
-    container_scope, set_position,
+    Matcher, NameKind, ORGANIZATION_MID, PendingName, ROOMS_CONTAINER, ROOMS_CONTAINER_DN,
+    Resolution, container_scope, set_position,
 };
 use templates::Template;
 use types::type_state::DataType;
@@ -143,7 +144,7 @@ impl From<BookError> for Failure {
 type NspiResult = Result<(), Failure>;
 
 impl NspiRequestHandler<'_> {
-    fn session_key(&self) -> Result<SessionKey, ResponseCode> {
+    fn session_key(&self) -> SessionKey {
         self.envelope
             .context_key(SessionKind::Nspi, self.access_token.account_id())
     }
@@ -166,17 +167,14 @@ impl NspiRequestHandler<'_> {
                 }
                 let mut body = Vec::with_capacity(32);
                 self.error_body(&mut body, err.status());
-                return Ok(self.reply(body, self.session_key().ok(), false));
+                return Ok(self.reply(body));
             }
         };
         match request {
             NspiRequest::Bind(bind) => self.bind(&bind).await,
             NspiRequest::Unbind => self.unbind().await,
             request => {
-                let key = match self.session_key() {
-                    Ok(key) => key,
-                    Err(code) => return Ok(Reply::response_code(code)),
-                };
+                let key = self.session_key();
                 if !self.touch(key).await? {
                     return Ok(Reply::response_code(ResponseCode::ContextNotFound));
                 }
@@ -196,20 +194,15 @@ impl NspiRequestHandler<'_> {
                     }
                     Err(Failure::Store(err)) => return Err(err),
                 }
-                Ok(self.reply(body, Some(key), false))
+                Ok(self.reply(body))
             }
         }
     }
 
-    fn reply(&self, body: Vec<u8>, key: Option<SessionKey>, expired: bool) -> Reply {
+    fn reply(&self, body: Vec<u8>) -> Reply {
         Reply {
             body,
             response_code: None,
-            cookies: key.map(|context| CookieSet {
-                context,
-                sequence: None,
-                expired,
-            }),
             expiration: Some(Expiration::Session),
         }
     }
@@ -219,7 +212,7 @@ impl NspiRequestHandler<'_> {
         let mut body = Vec::with_capacity(32);
         if bind.flags & BIND_ANONYMOUS != 0 {
             self.error_body(&mut body, NspiStatus::NOT_SUPPORTED);
-            return Ok(self.reply(body, None, false));
+            return Ok(self.reply(body));
         }
         let state = bind.state.as_ref();
         if state.is_some_and(|state| {
@@ -228,23 +221,21 @@ impl NspiRequestHandler<'_> {
             write_nspi_success(&mut body, NspiStatus::INVALID_CODEPAGE, |out| {
                 write_server_guid(out, &server_guid)
             });
-            return Ok(self.reply(body, None, false));
+            return Ok(self.reply(body));
         }
-        if let Ok(previous) = self.session_key() {
-            self.end_session(previous).await?;
-        }
+        let key = self.session_key();
+        self.end_session(key).await?;
         let mut types = Bitmap::<DataType>::all();
-        restrict_data_types(self.access_token, &mut types);
+        self.access_token.restrict_data_types(&mut types);
         if !types.contains(DataType::Principal) {
             self.error_body(&mut body, NspiStatus::LOGON_FAILED);
-            return Ok(self.reply(body, None, false));
+            return Ok(self.reply(body));
         }
         let account_id = self.access_token.account_id();
         if !connect_allowed(self.server, account_id).await? {
             write_failure_body(&mut body, StatusCode::SERVER_TOO_BUSY);
-            return Ok(self.reply(body, None, false));
+            return Ok(self.reply(body));
         }
-        let key = SessionKey::generate(SessionKind::Nspi, account_id);
         save_session(
             self.server,
             key,
@@ -258,17 +249,14 @@ impl NspiRequestHandler<'_> {
         write_nspi_success(&mut body, NspiStatus::SUCCESS, |out| {
             write_server_guid(out, &server_guid)
         });
-        Ok(self.reply(body, Some(key), false))
+        Ok(self.reply(body))
     }
 
     async fn unbind(&self) -> trc::Result<Reply> {
-        let key = self.session_key().ok();
-        if let Some(key) = key {
-            self.end_session(key).await?;
-        }
+        self.end_session(self.session_key()).await?;
         let mut body = Vec::with_capacity(12);
         write_nspi_success(&mut body, NspiStatus::UNBIND_SUCCESS, |_| {});
-        Ok(self.reply(body, key, true))
+        Ok(self.reply(body))
     }
 
     fn endpoint_url(
@@ -353,12 +341,8 @@ impl NspiRequestHandler<'_> {
     }
 
     async fn ping(&self) -> trc::Result<Reply> {
-        let key = match self.session_key() {
-            Ok(key) => key,
-            Err(code) => return Ok(Reply::response_code(code)),
-        };
-        if self.touch(key).await? {
-            Ok(self.reply(Vec::new(), Some(key), false))
+        if self.touch(self.session_key()).await? {
+            Ok(self.reply(Vec::new()))
         } else {
             Ok(Reply::response_code(ResponseCode::ContextNotFound))
         }
@@ -611,6 +595,10 @@ async fn get_prop_list(
         write_prop_list(out, request.flags, all_tags());
         return Ok(());
     }
+    if request.mid == ORGANIZATION_MID {
+        write_prop_list(out, request.flags, Organization::tags());
+        return Ok(());
+    }
     book.set_resource_detail(ResourceDetail::Full);
     let entry = match book.key_of(request.mid).await? {
         Some(key) => book.entry(&key).await?,
@@ -634,32 +622,52 @@ fn write_prop_list(out: &mut Vec<u8>, flags: u32, tags: impl Iterator<Item = Pro
 async fn get_props(book: &mut Book<'_>, request: &GetProps<'_>, out: &mut Vec<u8>) -> NspiResult {
     let stat = request.state.ok_or(NspiStatus::INVALID_PARAMETER)?;
     let columns = request.tags.as_ref().map(capped).transpose()?;
+    let form = entry_id_form(request.flags);
+    if MinimalId(stat.current_rec) == ORGANIZATION_MID {
+        let Some(organization) = Organization::new(book.server_guid()) else {
+            return Err(NspiStatus::GENERAL_FAILURE.into());
+        };
+        return write_props(
+            out,
+            &stat,
+            columns,
+            request.flags,
+            Organization::tags(),
+            |tag| organization.value(tag, form),
+        )
+        .map_err(Failure::from);
+    }
     book.set_resource_detail(resource_detail(columns.as_deref()));
     let entry = match book.key_of(MinimalId(stat.current_rec)).await? {
         Some(key) => book.entry(&key).await?,
         None => None,
     };
-    write_props(out, &stat, columns, request.flags, entry.as_ref()).map_err(Failure::from)
+    let entry = entry.as_ref();
+    write_props(
+        out,
+        &stat,
+        columns,
+        request.flags,
+        entry.into_iter().flat_map(entry_tags),
+        |tag| entry.and_then(|entry| AbValue::of(entry, tag, form)),
+    )
+    .map_err(Failure::from)
 }
 
-fn write_props(
+fn write_props<'e>(
     out: &mut Vec<u8>,
     stat: &Stat,
     columns: Option<Vec<PropTag>>,
     flags: u32,
-    entry: Option<&AbEntry>,
+    tags: impl Iterator<Item = PropTag>,
+    values: impl Fn(PropTag) -> Option<AbValue<'e>>,
 ) -> Result<(), NspiStatus> {
     let code_page = code_page(stat.code_page)?;
-    let form = entry_id_form(flags);
     let columns = columns.unwrap_or_else(|| {
-        entry
-            .into_iter()
-            .flat_map(entry_tags)
-            .filter(|tag| flags & SKIP_OBJECTS == 0 || tag.ptype() != PropType::Object)
+        tags.filter(|tag| flags & SKIP_OBJECTS == 0 || tag.ptype() != PropType::Object)
             .map(as_string8)
             .collect()
     });
-    let values = |tag: PropTag| entry.and_then(|entry| AbValue::of(entry, tag, form));
     let status = if columns.iter().all(|tag| values(*tag).is_some()) {
         NspiStatus::SUCCESS
     } else {
@@ -838,7 +846,7 @@ async fn seek_entries(
     {
         return Err(NspiStatus::GENERAL_FAILURE.into());
     }
-    let anchor = Anchor::Prefix(fold(&target).into_boxed_str());
+    let anchor = Anchor::Prefix(sort_key(&target).into_boxed_str());
     let columns = request.columns.as_ref().map(capped).transpose()?;
     book.set_resource_detail(resource_detail(columns.as_deref()));
     let entries = match request
@@ -1072,6 +1080,9 @@ async fn compare_min_ids(
 async fn mod_props(book: &Book<'_>, request: &ModProps<'_>) -> NspiResult {
     let current = request.state.map(|stat| MinimalId(stat.current_rec));
     let located = match current {
+        Some(ORGANIZATION_MID) if request.tags.is_some() => {
+            return Err(NspiStatus::INVALID_OBJECT.into());
+        }
         Some(mid) if request.tags.is_some() => book.key_of(mid).await?.is_some(),
         _ => false,
     };
@@ -1111,6 +1122,10 @@ async fn mod_link_att(
 async fn dn_to_min_id(book: &Book<'_>, request: &DnToMinId<'_>, out: &mut Vec<u8>) -> NspiResult {
     let mut mids = Vec::with_capacity(request.names.map_or(0, |names| names.iter().size_hint().0));
     for dn in request.names.iter().flat_map(|names| names.iter()) {
+        if is_org_dn(dn) {
+            mids.push(ORGANIZATION_MID);
+            continue;
+        }
         let key = match directory_ref_from_dn(dn) {
             Some(principal) => book.principal_key(principal).await?,
             None => None,

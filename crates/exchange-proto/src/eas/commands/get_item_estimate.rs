@@ -1,7 +1,7 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
- * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
+ * SPDX-License-Identifier: AGPL-3.0-only
  */
 
 use std::borrow::Cow;
@@ -24,7 +24,7 @@ pub struct EstimateCollection<'a> {
     pub sync_key: Option<SyncKeyStr<'a>>,
     pub collection_id: Cow<'a, str>,
     pub conversation_mode: Option<bool>,
-    pub options: SmallVec<[SyncOptions; 2]>,
+    pub options: SmallVec<SyncOptions, 2>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

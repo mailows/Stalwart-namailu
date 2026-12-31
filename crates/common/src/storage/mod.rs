@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
  * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
  */
@@ -11,7 +11,7 @@ use registry::{
     types::EnumImpl,
 };
 // SPDX-SnippetBegin
-// SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+// SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
 // SPDX-License-Identifier: LicenseRef-SEL
 #[cfg(feature = "enterprise")]
 use registry::schema::enums::TenantStorageQuota;
@@ -28,12 +28,12 @@ pub mod archive;
 pub mod batch;
 pub mod blob;
 pub mod chunk;
-pub mod create_lock;
 pub mod dav;
 pub mod document;
 pub mod encryption;
 pub mod index;
 pub mod metadata;
+pub mod parent_ref;
 pub mod quota;
 pub mod search;
 pub mod state;
@@ -43,11 +43,11 @@ pub mod transaction;
 pub struct ObjectQuota([u32; StorageQuota::COUNT]);
 
 // SPDX-SnippetBegin
-// SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+// SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
 // SPDX-License-Identifier: LicenseRef-SEL
 #[cfg(feature = "enterprise")]
 #[derive(Debug, Clone)]
-pub struct TenantQuota([u32; TenantStorageQuota::COUNT - 1]);
+pub struct TenantQuota([u32; TenantStorageQuota::COUNT]);
 // SPDX-SnippetEnd
 
 impl Server {
@@ -77,7 +77,7 @@ impl Server {
     }
 
     // SPDX-SnippetBegin
-    // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+    // SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
     // SPDX-License-Identifier: LicenseRef-SEL
     #[cfg(feature = "enterprise")]
     #[inline(always)]
@@ -91,11 +91,6 @@ impl Server {
         &self.core.storage.metrics
     }
     // SPDX-SnippetEnd
-
-    #[inline(always)]
-    pub fn get_directory(&self, id: &u32) -> Option<&Arc<Directory>> {
-        self.core.storage.directories.get(id)
-    }
 
     #[inline(always)]
     pub fn get_default_directory(&self) -> Option<&Arc<Directory>> {
@@ -158,13 +153,5 @@ impl Server {
             .await
             .caused_by(trc::location!())
             .map(|_| (pending, due))
-    }
-
-    #[cfg(not(feature = "enterprise"))]
-    pub async fn logo_resource(
-        &self,
-        _: &str,
-    ) -> trc::Result<Option<crate::manager::application::Resource<bytes::Bytes>>> {
-        Ok(None)
     }
 }

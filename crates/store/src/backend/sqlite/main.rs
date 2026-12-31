@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
  * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
  */
@@ -12,7 +12,7 @@ use crate::{
 use ::registry::schema::structs;
 use r2d2::Pool;
 use rusqlite::Connection;
-use std::path::Path;
+use std::{path::Path, sync::Arc};
 
 const PAGE_SIZE: u32 = 8192;
 const CACHE_SIZE_KIB: i64 = -32768;

@@ -1,13 +1,14 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
- * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
+ * SPDX-License-Identifier: AGPL-3.0-only
  */
 
 pub mod attach_row;
 mod distlist;
 mod early_reply;
 pub mod edit;
+pub mod event_files;
 pub mod fai;
 pub mod groupware_import;
 pub mod groupware_move;
@@ -15,7 +16,9 @@ pub mod groupware_save;
 pub mod import;
 pub mod load;
 mod meeting_copy;
+mod meeting_counter;
 mod meeting_decline;
+mod meeting_forward;
 pub mod object_row;
 pub mod recipient_order;
 mod recipient_row;
@@ -30,18 +33,18 @@ use super::{
     props::{MAX_INLINE_VALUE, PropBag, PropOut},
     staged::{attachment_size, content_size},
     state::{AttachmentObject, MessageObject, RecipientColumns, ServerObject},
-    store::StoreGuids,
+    store::{Replicas, StoreGuids},
 };
 use crate::{
     folders::{FolderNode, SpecialFolder},
     mail::AccountCategories,
     mapi::ids::{IdSpace, MapiId},
     receipt::receipt_pending,
-    store::{FolderKind, FolderRef, named::AccountNamedProps},
+    store::{FolderKind, FolderRef, alias::GroupwareKind, named::AccountNamedProps},
 };
 use common::cache::{
     email::MessageRef,
-    exchange::{ExchangeAccountCache, Placement},
+    exchange::{ExchangeAccountCache, FolderKey, Placement},
 };
 use email::cache::email::MessageCacheAccess;
 use exchange_proto::{
@@ -61,7 +64,7 @@ use exchange_proto::{
         prop::row::RowValues,
         prop::{
             CodePage, NamedPropMap, OwnedPropValue, PropId, PropKey, PropKeyRef, PropTag, PropType,
-            PropValue, tags,
+            PropValue, sets::PSETID_COMMON, tags,
         },
         recipient::{RecipientKind, RecipientRow, flags},
         rop::{
@@ -98,6 +101,10 @@ const MEETING_CLASS_PREFIX: &[u8] = b"IPM.Schedule.Meeting.";
 const MAX_OPEN_RECIPIENTS: usize = 255;
 const MAX_READ_RECIPIENTS: usize = 254;
 const OPEN_MODE_CREATE: u8 = 0x02;
+const SMART_NO_ATTACH: PropKeyRef<'static> = PropKeyRef::Lid {
+    set: PSETID_COMMON,
+    lid: 0x8514,
+};
 const BODY_SOURCES: [PropId; 3] = [
     tags::BODY.id(),
     tags::BODY_HTML.id(),
@@ -214,9 +221,9 @@ impl RopContext<'_, '_> {
             .ok_or(RopError::Code(ErrorCode::NULL_OBJECT))?;
         let mailbox_id = logon.mailbox_id;
         let folder = self.folder_id(mailbox_id, request.folder_id).await?;
-        let id = MapiId::from_eid(request.message_id)
-            .filter(|id| !id.space.is_folder())
-            .ok_or(ErrorCode::NOT_FOUND)?;
+        let id = self
+            .message_id(mailbox_id, folder.counter(), request.message_id)
+            .await?;
         let folder = self
             .outbox_mirror(mailbox_id, folder, id)
             .await?
@@ -513,7 +520,7 @@ impl RopContext<'_, '_> {
         request: &ReadRecipients,
     ) -> RopResult {
         let handle = self.input(rop.header.input_handle)?;
-        let (message, columns): (MessageObject, SmallVec<[PropTag; 32]>) = match self
+        let (message, columns): (MessageObject, SmallVec<PropTag, 32>) = match self
             .state
             .get(handle)
         {
@@ -523,7 +530,7 @@ impl RopContext<'_, '_> {
                     RecipientColumns::Unannounced => {
                         return Err(RopError::Code(ErrorCode::NOT_FOUND));
                     }
-                    RecipientColumns::Fixed => SmallVec::from_slice(&RECIPIENT_COLUMNS),
+                    RecipientColumns::Fixed => SmallVec::from(&RECIPIENT_COLUMNS),
                     RecipientColumns::Client(tags) => tags.iter().copied().map(PropTag).collect(),
                 },
             ),
@@ -612,6 +619,14 @@ pub fn message_bag(
     let mut bag = PropBag::with_capacity(1024);
     let mut email = None;
     let mut search_key = None;
+    let has_attachments = !content.attachments.is_empty();
+    let with_attachments = |flags: i32| {
+        if has_attachments {
+            flags | message_flags::HAS_ATTACH
+        } else {
+            flags & !message_flags::HAS_ATTACH
+        }
+    };
     if let (true, Some(id), Some(folder)) = (
         message.path.is_empty(),
         message.id(),
@@ -636,37 +651,27 @@ pub fn message_bag(
                     Some(OwnedPropValue::Bool(true))
                 );
             let resend = object_row::is_resend(&content.props);
-            if notify_read || resend {
-                let mut flags = email_message_flags(item, &mailbox.exchange);
-                if notify_read {
-                    flags |= message_flags::NOTIFY_READ;
-                }
-                if resend {
-                    flags |= message_flags::RESEND;
-                }
-                bag.remove(tags::MESSAGE_FLAGS);
-                bag.push_i32(tags::MESSAGE_FLAGS, flags);
+            let mut flags = with_attachments(email_message_flags(item, &mailbox.exchange));
+            if notify_read {
+                flags |= message_flags::NOTIFY_READ;
             }
+            if resend {
+                flags |= message_flags::RESEND;
+            }
+            bag.remove(tags::MESSAGE_FLAGS);
+            bag.push_i32(tags::MESSAGE_FLAGS, flags);
+            bag.remove(tags::HAS_ATTACHMENTS);
         }
     } else {
-        let has_attachments = !content.attachments.is_empty();
         bag.push_i32(tags::OBJECT_TYPE, MAPI_MESSAGE);
-        bag.push_bool(tags::HAS_ATTACHMENTS, has_attachments);
         if let Some(OwnedPropValue::I32(flags)) = content
             .props
             .get(PropKeyRef::Tag(tags::MESSAGE_FLAGS.id()), PropType::I32)
         {
-            let flags = *flags & !message_flags::HAS_ATTACH;
-            bag.push_i32(
-                tags::MESSAGE_FLAGS,
-                if has_attachments {
-                    flags | message_flags::HAS_ATTACH
-                } else {
-                    flags
-                },
-            );
+            bag.push_i32(tags::MESSAGE_FLAGS, with_attachments(*flags));
         }
     }
+    bag.push_bool(tags::HAS_ATTACHMENTS, has_attachments);
     if !bag.contains(tags::MESSAGE_FLAGS)
         && content
             .props
@@ -688,6 +693,13 @@ pub fn message_bag(
     }
     if email.is_some() {
         normalize_follow_up(&mut bag);
+        if let Some(tag) = AccountNamedProps::new(&mailbox.exchange)
+            .id(SMART_NO_ATTACH)
+            .map(|id| PropTag::new(id, PropType::Bool))
+            .filter(|tag| !bag.contains(*tag))
+        {
+            bag.push_bool(tag, content.attachments.iter().all(is_hidden));
+        }
     }
     if let (Some(item), CategorySource::Stored) = (email, categories) {
         push_categories(&mut bag, mailbox, item);
@@ -764,6 +776,15 @@ fn push_display_recipients(bag: &mut PropBag, recipients: &[ContentBag]) {
         bag.remove(tag);
         bag.push_text(tag, &names);
     }
+}
+
+fn is_hidden(attachment: &Attachment) -> bool {
+    matches!(
+        attachment
+            .props
+            .get_any(PropKeyRef::Tag(tags::ATTACHMENT_HIDDEN.id())),
+        Some(OwnedPropValue::Bool(true))
+    )
 }
 
 const CONVERSATION_GUID: Range<usize> = 6..22;
@@ -860,18 +881,38 @@ pub fn derived_attach_size(item: &Attachment) -> Option<i32> {
     }
 }
 
-pub struct MessageParent {
+pub struct MessageParent<'x> {
     id: MapiId,
     key: Gid,
+    items: Option<(FolderKey, &'x ExchangeAccountCache)>,
 }
 
-impl MessageParent {
-    pub fn new(guids: &StoreGuids, exchange: &ExchangeAccountCache, folder: MapiId) -> Self {
+impl<'x> MessageParent<'x> {
+    pub fn new(guids: &StoreGuids, exchange: &'x ExchangeAccountCache, folder: MapiId) -> Self {
         let id = folder.to_client(exchange);
+        let items = match folder.to_node() {
+            Some(FolderNode::Stored(FolderRef { kind, id })) if !exchange.replicas.is_empty() => {
+                GroupwareKind::from_folder(kind).map(|kind| (kind.folder(id), exchange))
+            }
+            _ => None,
+        };
         MessageParent {
             id,
             key: guids.gid(id),
+            items,
         }
+    }
+
+    fn source_key(&self, guids: &StoreGuids, id: MapiId) -> Gid {
+        self.items
+            .filter(|_| id.space.groupware().is_some())
+            .and_then(|(folder, exchange)| {
+                let key = exchange
+                    .groupware_key(folder, id.id)
+                    .filter(|key| !key.is_local())?;
+                Replicas::new(guids.replica, &exchange.replicas).gid(MapiId::item_eid(key))
+            })
+            .unwrap_or_else(|| guids.gid(id))
     }
 
     pub fn server_id(&self) -> Vec<u8> {
@@ -886,7 +927,12 @@ impl MessageParent {
     }
 }
 
-pub fn push_message_ids(bag: &mut PropBag, guids: &StoreGuids, parent: &MessageParent, id: MapiId) {
+pub fn push_message_ids(
+    bag: &mut PropBag,
+    guids: &StoreGuids,
+    parent: &MessageParent<'_>,
+    id: MapiId,
+) {
     let id = id.to_client_message();
     let eid = id.to_eid();
     let folder = parent.id;
@@ -900,7 +946,7 @@ pub fn push_message_ids(bag: &mut PropBag, guids: &StoreGuids, parent: &MessageP
     );
     bag.push_entry_id(tags::ENTRY_ID, &guids.message_entry_id(folder, id));
     bag.push_entry_id(tags::PARENT_ENTRY_ID, &guids.folder_entry_id(folder));
-    bag.push_binary(tags::SOURCE_KEY, &guids.gid(id).to_wire());
+    bag.push_binary(tags::SOURCE_KEY, &parent.source_key(guids, id).to_wire());
     bag.push_binary(tags::PARENT_SOURCE_KEY, &parent.key.to_wire());
     bag.push_binary(tags::INSTANCE_KEY, &id.counter().to_le_bytes());
 }

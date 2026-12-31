@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
  * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
  */
@@ -69,6 +69,10 @@ impl MetadataKinds {
 
     pub const fn union(self, other: MetadataKinds) -> Self {
         MetadataKinds(self.0 | other.0)
+    }
+
+    pub const fn without(self, other: MetadataKinds) -> Self {
+        MetadataKinds(self.0 & !other.0)
     }
 
     pub fn insert(&mut self, other: MetadataKinds) {

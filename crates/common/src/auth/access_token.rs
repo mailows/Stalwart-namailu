@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
  * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
  */
@@ -57,41 +57,12 @@ impl Server {
         match account {
             Account::User(account) => {
                 // SPDX-SnippetBegin
-                // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+                // SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
                 // SPDX-License-Identifier: LicenseRef-SEL
                 #[cfg(feature = "enterprise")]
                 let tenant_id = account.member_tenant_id.map(|t| t.id() as u32);
                 // SPDX-SnippetEnd
-                let role_ids = match &account.roles {
-                    UserRoles::User => self.core.network.security.default_role_ids_user.as_slice(),
-                    // SPDX-SnippetBegin
-                    // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
-                    // SPDX-License-Identifier: LicenseRef-SEL
-                    #[cfg(feature = "enterprise")]
-                    UserRoles::Admin if tenant_id.is_some() => self
-                        .core
-                        .network
-                        .security
-                        .default_role_ids_tenant
-                        .as_slice(),
-                    // SPDX-SnippetEnd
-                    UserRoles::Admin => {
-                        self.core.network.security.default_role_ids_admin.as_slice()
-                    }
-                    UserRoles::Custom(custom_roles) => custom_roles.role_ids.as_slice(),
-                };
-                // SPDX-SnippetBegin
-                // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
-                // SPDX-License-Identifier: LicenseRef-SEL
-                #[cfg(feature = "enterprise")]
-                let permissions = self
-                    .effective_permissions(&account.permissions, role_ids, tenant_id)
-                    .await?;
-                // SPDX-SnippetEnd
-                #[cfg(not(feature = "enterprise"))]
-                let permissions = self
-                    .effective_permissions(&account.permissions, role_ids)
-                    .await?;
+                let permissions = self.user_account_permissions(&account).await?;
 
                 let member_of = account
                     .member_group_ids
@@ -108,7 +79,7 @@ impl Server {
                 let mut credential_version = 0;
                 let mut credential_scopes = Vec::with_capacity(account.credentials.len());
 
-                credential_scopes.push(AccessScope::new(permissions.finalize(), u32::MAX));
+                credential_scopes.push(AccessScope::new(permissions, u32::MAX));
 
                 for credential in account.credentials {
                     match credential {
@@ -175,7 +146,7 @@ impl Server {
                     credential_version,
                     account_id,
                     // SPDX-SnippetBegin
-                    // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+                    // SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
                     // SPDX-License-Identifier: LicenseRef-SEL
                     #[cfg(feature = "enterprise")]
                     tenant_id,
@@ -193,7 +164,7 @@ impl Server {
                 roles,
                 permissions,
                 // SPDX-SnippetBegin
-                // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+                // SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
                 // SPDX-License-Identifier: LicenseRef-SEL
                 #[cfg(feature = "enterprise")]
                 member_tenant_id,
@@ -204,7 +175,7 @@ impl Server {
                 roles,
                 permissions,
                 // SPDX-SnippetBegin
-                // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+                // SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
                 // SPDX-License-Identifier: LicenseRef-SEL
                 #[cfg(feature = "enterprise")]
                 member_tenant_id,
@@ -215,7 +186,7 @@ impl Server {
                     .role_ids()
                     .unwrap_or(self.core.network.security.default_role_ids_group.as_slice());
                 // SPDX-SnippetBegin
-                // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+                // SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
                 // SPDX-License-Identifier: LicenseRef-SEL
                 #[cfg(feature = "enterprise")]
                 let tenant_id = member_tenant_id.map(|t| t.id() as u32);
@@ -235,7 +206,7 @@ impl Server {
                     credential_version: 0,
                     account_id,
                     // SPDX-SnippetBegin
-                    // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+                    // SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
                     // SPDX-License-Identifier: LicenseRef-SEL
                     #[cfg(feature = "enterprise")]
                     tenant_id,
@@ -583,6 +554,24 @@ impl AccessToken {
         if let Some(scopes) = self.oauth_scopes() {
             types.intersection(&scope_data_types(scopes));
         }
+        for data_type in *types {
+            if data_type_permission(data_type)
+                .is_some_and(|permission| !self.has_permission(permission))
+            {
+                types.remove(data_type);
+            }
+        }
+    }
+
+    pub fn push_scope_matches(
+        &self,
+        previous: &AccessToken,
+        requested: Bitmap<DataType>,
+        subscribed: Bitmap<DataType>,
+    ) -> bool {
+        let mut types = requested;
+        self.restrict_data_types(&mut types);
+        types == subscribed && self.member_ids().eq(previous.member_ids())
     }
 
     #[inline(always)]
@@ -619,7 +608,7 @@ impl AccessToken {
     }
 
     // SPDX-SnippetBegin
-    // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+    // SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
     // SPDX-License-Identifier: LicenseRef-SEL
     #[cfg(feature = "enterprise")]
     #[inline(always)]
@@ -665,6 +654,18 @@ impl AccessToken {
         self.inner.account_id == account_id
             || self.inner.member_of.contains(&account_id)
             || self.has_permission(Permission::Impersonate)
+    }
+
+    pub fn may_query_any_account(&self) -> bool {
+        // SPDX-SnippetBegin
+        // SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
+        // SPDX-License-Identifier: LicenseRef-SEL
+        #[cfg(feature = "enterprise")]
+        if self.inner.tenant_id.is_some() {
+            return false;
+        }
+        // SPDX-SnippetEnd
+        self.has_permission(Permission::SysAccountQuery)
     }
 
     pub fn is_account_id(&self, account_id: u32) -> bool {
@@ -771,7 +772,7 @@ impl AccessToken {
                     scopes: scopes.into_boxed_slice(),
                     account_id: old_inner.account_id,
                     // SPDX-SnippetBegin
-                    // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+                    // SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
                     // SPDX-License-Identifier: LicenseRef-SEL
                     #[cfg(feature = "enterprise")]
                     tenant_id: old_inner.tenant_id,
@@ -950,7 +951,7 @@ impl AccessToken {
         ChangedBy {
             account_id: self.account_id(),
             // SPDX-SnippetBegin
-            // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+            // SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
             // SPDX-License-Identifier: LicenseRef-SEL
             #[cfg(feature = "enterprise")]
             tenant_id: self.tenant_id(),
@@ -982,7 +983,7 @@ impl AccessToken {
             inner: Arc::new(AccessTokenInner {
                 account_id,
                 // SPDX-SnippetBegin
-                // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+                // SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
                 // SPDX-License-Identifier: LicenseRef-SEL
                 #[cfg(feature = "enterprise")]
                 tenant_id: Default::default(),
@@ -1021,7 +1022,7 @@ impl AccessTokenInner {
     }
 
     // SPDX-SnippetBegin
-    // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+    // SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
     // SPDX-License-Identifier: LicenseRef-SEL
     #[cfg(feature = "enterprise")]
     pub fn with_tenant_id(mut self, tenant_id: Option<u32>) -> Self {
@@ -1080,7 +1081,7 @@ impl AccessTokenInner {
         AccessTokenInner {
             account_id: RECOVERY_ADMIN_ID,
             // SPDX-SnippetBegin
-            // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+            // SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
             // SPDX-License-Identifier: LicenseRef-SEL
             #[cfg(feature = "enterprise")]
             tenant_id: Default::default(),
@@ -1202,7 +1203,7 @@ fn hash_account(account: &Account) -> u64 {
     match account {
         Account::User(account) => {
             // SPDX-SnippetBegin
-            // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+            // SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
             // SPDX-License-Identifier: LicenseRef-SEL
             #[cfg(feature = "enterprise")]
             account.member_tenant_id.hash(&mut s);
@@ -1237,7 +1238,7 @@ fn hash_account(account: &Account) -> u64 {
             roles,
             permissions,
             // SPDX-SnippetBegin
-            // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+            // SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
             // SPDX-License-Identifier: LicenseRef-SEL
             #[cfg(feature = "enterprise")]
             member_tenant_id,
@@ -1248,7 +1249,7 @@ fn hash_account(account: &Account) -> u64 {
             roles,
             permissions,
             // SPDX-SnippetBegin
-            // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+            // SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
             // SPDX-License-Identifier: LicenseRef-SEL
             #[cfg(feature = "enterprise")]
             member_tenant_id,
@@ -1256,7 +1257,7 @@ fn hash_account(account: &Account) -> u64 {
             ..
         }) => {
             // SPDX-SnippetBegin
-            // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+            // SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
             // SPDX-License-Identifier: LicenseRef-SEL
             #[cfg(feature = "enterprise")]
             member_tenant_id.hash(&mut s);
@@ -1305,6 +1306,31 @@ fn hash_credential_permissions(hasher: &mut AHasher, permissions: &structs::Cred
             3u8.hash(hasher);
             permissions.permissions.as_slice().hash(hasher);
         }
+    }
+}
+
+const fn data_type_permission(data_type: DataType) -> Option<Permission> {
+    match data_type {
+        DataType::Email | DataType::EmailDelivery | DataType::Mdn => Some(Permission::JmapEmailGet),
+        DataType::EmailSubmission => Some(Permission::JmapEmailSubmissionGet),
+        DataType::Mailbox => Some(Permission::JmapMailboxGet),
+        DataType::Thread => Some(Permission::JmapThreadGet),
+        DataType::Identity => Some(Permission::JmapIdentityGet),
+        DataType::SearchSnippet => Some(Permission::JmapSearchSnippetGet),
+        DataType::VacationResponse => Some(Permission::JmapVacationResponseGet),
+        DataType::SieveScript => Some(Permission::JmapSieveScriptGet),
+        DataType::Calendar => Some(Permission::JmapCalendarGet),
+        DataType::CalendarEvent | DataType::CalendarAlert => Some(Permission::JmapCalendarEventGet),
+        DataType::CalendarEventNotification => Some(Permission::JmapCalendarEventNotificationGet),
+        DataType::ParticipantIdentity => Some(Permission::JmapParticipantIdentityGet),
+        DataType::AddressBook => Some(Permission::JmapAddressBookGet),
+        DataType::ContactCard => Some(Permission::JmapContactCardGet),
+        DataType::FileNode => Some(Permission::JmapFileNodeGet),
+        DataType::Principal => Some(Permission::JmapPrincipalGet),
+        DataType::PushSubscription => Some(Permission::JmapPushSubscriptionGet),
+        DataType::Quota => Some(Permission::JmapQuotaGet),
+        DataType::ShareNotification => Some(Permission::JmapShareNotificationGet),
+        DataType::Core | DataType::None => None,
     }
 }
 
