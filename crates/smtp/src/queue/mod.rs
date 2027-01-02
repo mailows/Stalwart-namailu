@@ -276,6 +276,9 @@ pub const FROM_SIEVE_REDIRECT: u64 = 1 << 50;
 /// naMailu fork (#7): every generated user-Sieve copy is rechecked before each
 /// delivery attempt (`outbound/scan_pending.rs`).
 pub const FROM_SIEVE_POLICY: u64 = 1 << 51;
+/// naMailu fork (#7): unchanged redirect of a message classified as ham on arrival; a
+/// postponed DATA scan keeps that verdict (`email::sieve::outbound_hook`).
+pub const FROM_SIEVE_INBOUND_HAM: u64 = 1 << 52;
 
 /// naMailu fork (#7): RCPT hook of this generated Sieve recipient did not answer yet;
 /// the queue asks it (and reserves quota) before delivery. Cleared once allowed.

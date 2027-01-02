@@ -125,6 +125,18 @@ internet carries them, so every such redirect used to be dropped ("Final Sieve D
 scan rejected the generated message"). The DATA hook of authenticated SMTP
 (`apply_scan_verdict_headers`, change 9) accepts the same deletions.
 
+Since 2 Jan 2027 a forwarded message keeps the verdict of its own delivery: a
+message that was not spam on arrival must not become spam because it is forwarded.
+The DATA hook gets `context.sieve` = `redirect` (it used to be `message` for every
+copy) and `sieveInboundVerdict` = `ham` when the recipient's inbound percentage is
+known and below 50 and the script left the message byte-identical
+(`inherits_inbound_ham`); the scanner then checks malware but not the score. Mail
+without an inbound verdict (internal authenticated mail) and mail edited by the
+script is scored as before, so a forward cannot launder outgoing spam. A message
+classified as spam on arrival is not redirected at all and is filed as junk. The
+verdict survives a postponed scan as `FROM_SIEVE_INBOUND_HAM` (bit 52). The scanner
+must be deployed first; an older one ignores the new field.
+
 ## Delayed send charges the quota at release (8)
 
 A hook that charges per-account quota at RCPT would charge a held message

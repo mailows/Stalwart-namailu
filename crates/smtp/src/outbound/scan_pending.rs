@@ -17,12 +17,13 @@
 //! and current STOP/suspension state, without charging an approved recipient.
 
 use crate::queue::{
-    Error, ErrorDetails, FROM_SIEVE_POLICY, FROM_SIEVE_REDIRECT, MessageWrapper, Metadata,
+    Error, ErrorDetails, FROM_SIEVE_INBOUND_HAM, FROM_SIEVE_POLICY, FROM_SIEVE_REDIRECT,
+    MessageWrapper, Metadata,
     RCPT_SIEVE_SCAN_PENDING, RCPT_SIEVE_UNCHECKED, Status,
 };
 use common::Server;
 use email::sieve::outbound_hook::{
-    SieveDataScan, SievePhase, SieveRcptCheck, sieve_data_scan, sieve_outbound_check,
+    SieveCopyKind, SieveDataScan, SievePhase, SieveRcptCheck, sieve_data_scan, sieve_outbound_check,
 };
 use store::write::now;
 
@@ -140,7 +141,13 @@ impl MessageWrapper {
             .get_blob(self.message.blob_hash.as_slice(), 0..usize::MAX)
             .await
         {
-            Ok(Some(raw)) => sieve_data_scan(server, &login, &recipients, &raw).await,
+            Ok(Some(raw)) => {
+                let kind = SieveCopyKind {
+                    is_redirect,
+                    inbound_ham: self.message.flags & FROM_SIEVE_INBOUND_HAM != 0,
+                };
+                sieve_data_scan(server, &login, &recipients, &raw, kind).await
+            }
             _ => SieveDataScan::Unavailable,
         };
 
