@@ -62,6 +62,10 @@ pub struct IngestRecipient {
     pub rcpt_to: Option<String>,
     pub orcpt: Option<String>,
     pub spam_percentage: Option<u8>,
+    /// naMailu fork (#7): `spam_percentage` is the verdict on a message that came from
+    /// outside (`smtp::queue::Message::has_inbound_verdict`), so an unchanged redirect
+    /// may keep it.
+    pub inbound_verdict: bool,
 }
 
 impl IngestRecipient {

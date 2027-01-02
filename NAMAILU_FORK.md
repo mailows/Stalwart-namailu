@@ -130,9 +130,12 @@ message that was not spam on arrival must not become spam because it is forwarde
 The DATA hook gets `context.sieve` = `redirect` (it used to be `message` for every
 copy) and `sieveInboundVerdict` = `ham` when the recipient's inbound percentage is
 known and below 50 and the script left the message byte-identical
-(`inherits_inbound_ham`); the scanner then checks malware but not the score. Mail
-without an inbound verdict (internal authenticated mail) and mail edited by the
-script is scored as before, so a forward cannot launder outgoing spam. A message
+(`inherits_inbound_ham`); the scanner then checks malware but not the score. The
+verdict counts only for mail from outside (`Message::has_inbound_verdict`):
+authenticated submissions are classified too, and a Sieve copy carries the
+percentage of its original even when rewritten. Internal mail, mail edited by the
+script and a forward of a forward whose first copy did not inherit the verdict are
+scored as before, so a forward cannot launder outgoing spam. A message
 classified as spam on arrival is not redirected at all and is filed as junk. The
 verdict survives a postponed scan as `FROM_SIEVE_INBOUND_HAM` (bit 52). The scanner
 must be deployed first; an older one ignores the new field.

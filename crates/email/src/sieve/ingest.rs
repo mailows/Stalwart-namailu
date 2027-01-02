@@ -65,6 +65,7 @@ struct SieveMessage<'x> {
 
 struct SieveHandler<'x, 'r> {
     original_message: &'x [u8],
+    inbound_verdict: bool,
     server: &'x Server,
     session_id: u64,
     script_hash: u32,
@@ -374,7 +375,7 @@ impl SieveHandler<'_, '_> {
         };
         let inbound_ham = source == MessageSource::Redirect
             && super::outbound_hook::inherits_inbound_ham(
-                self.spam_percentage,
+                self.spam_percentage.filter(|_| self.inbound_verdict),
                 self.original_message,
                 message.raw_message.as_ref(),
             );
@@ -767,6 +768,7 @@ impl SieveScriptIngest for Server {
             max_received_headers,
             received_headers,
             original_message: raw_message,
+            inbound_verdict: envelope_to.inbound_verdict,
             messages: vec![SieveMessage {
                 raw_message: raw_message.into(),
                 file_into: Vec::new(),

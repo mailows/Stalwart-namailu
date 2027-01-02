@@ -49,6 +49,7 @@ impl MessageWrapper {
                 rcpt_to: rcpt.rcpt_to().map(str::to_string),
                 orcpt: rcpt.orcpt.as_ref().map(|orcpt| orcpt.to_string()),
                 spam_percentage: rcpt_spam_percentage(rcpt.flags),
+                inbound_verdict: self.message.has_inbound_verdict(),
             });
             pending_recipients.push((rcpt_idx, rcpt_addr));
         }

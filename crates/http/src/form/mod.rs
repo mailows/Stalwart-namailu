@@ -192,6 +192,7 @@ impl FormHandler for Server {
                             rcpt_to: None,
                             orcpt: None,
                             spam_percentage: None,
+                            inbound_verdict: false,
                         })
                         .collect(),
                     message_blob,

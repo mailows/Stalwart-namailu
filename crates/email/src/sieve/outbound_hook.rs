@@ -81,8 +81,8 @@ impl SieveCopyKind {
 
 /// A forwarded message keeps the verdict of its own delivery instead of being scored
 /// again as if the account had written it (without the original SPF/DKIM/DMARC results
-/// it always scores worse). Only for a message the inbound filter really classified as
-/// ham: internal authenticated mail has no verdict and is still scored, otherwise a
+/// it always scores worse). The caller passes a percentage only for mail from outside
+/// (`IngestRecipient::inbound_verdict`); authenticated mail is still scored, otherwise a
 /// spammer could launder mail through a forward of their own mailbox. Any change made by
 /// the script (`addheader`, `replace`…) also means a new score.
 pub(crate) fn inherits_inbound_ham(
@@ -696,7 +696,7 @@ mod inherited_verdict_tests {
         let raw = b"Subject: report\r\n\r\nbody";
         assert!(inherits_inbound_ham(Some(0), raw, raw));
         assert!(inherits_inbound_ham(Some(49), raw, raw));
-        // Spam, or never classified (internal authenticated mail).
+        // Spam, or no verdict on mail from outside.
         assert!(!inherits_inbound_ham(Some(50), raw, raw));
         assert!(!inherits_inbound_ham(None, raw, raw));
         // Changed by the script: prepended header, replaced body.
